@@ -31,6 +31,7 @@ Panel {
 
   // Drawer states
   property bool showAudioSettings: false
+  property bool showCodecSettings: false
   property bool showLogs: false
   property string logOutput: "Loading logs..."
   property string lastMessage: ""
@@ -41,20 +42,76 @@ Panel {
   property var audioOutputs: []
   property string ringMode: "both"
   property int ringVolume: 65
+  property var ringTones: []
+  property string ringTone: ""
+  property string ringToneToSave: ""
   property string ringMessage: ""
+  property int ringRevision: 0
+  property bool ringSavePending: false
+  function ringCommand(action, tone) {
+    var command = [dialerBin, action, ringMode, String(ringVolume)]
+    if (tone) command.push("--tone", tone)
+    return command
+  }
   function saveRing() {
     ringMessage = ""
+    ringRevision++
+    ringSavePending = true
     saveRingTimer.restart()
+  }
+  function flushRing() {
+    if (!ringSavePending || ringSaveProcess.running) return
+    ringSavePending = false
+    ringSaveProcess.tone = ringToneToSave
+    ringSaveProcess.command = ringCommand("set-ringer", ringSaveProcess.tone)
+    ringSaveProcess.running = true
   }
   Timer {
     id: saveRingTimer
     interval: 120
-    onTriggered: Quickshell.execDetached([root.dialerBin, "set-ringer", root.ringMode, String(root.ringVolume)])
+    onTriggered: root.flushRing()
+  }
+  Process {
+    id: ringSaveProcess
+    property string tone: ""
+    onExited: function(code) {
+      if (code === 0 && root.ringToneToSave === tone) root.ringToneToSave = ""
+      if (code !== 0 && !root.ringSavePending) root.ringMessage = "Could not save ringer settings."
+      if (root.ringSavePending && !saveRingTimer.running) Qt.callLater(root.flushRing)
+    }
   }
   Process {
     id: testRing
-    command: [root.dialerBin, "test-ringer", root.ringMode, String(root.ringVolume)]
-    onExited: function(code) { root.ringMessage = code === 0 ? "" : "Check the selected ringer device" }
+    onExited: function(code) {
+      if (code !== 0) root.ringMessage = "Could not play the ringtone on the selected output."
+    }
+  }
+
+  property var savedCodecs: []
+  property var codecOrder: []
+  property bool codecsEditable: false
+  property bool codecApplyPending: false
+  property string codecMessage: ""
+  readonly property bool codecsChanged: codecOrder.join(",") !== savedCodecs.join(",")
+  readonly property bool codecsBusy: codecsProcess.running || applyCodecsProcess.running
+
+  function loadCodecs() {
+    if (!codecsBusy) codecsProcess.running = true
+  }
+  function moveCodec(index, offset) {
+    var order = codecOrder.slice()
+    var other = index + offset
+    if (other < 0 || other >= order.length) return
+    order[index] = order[other]
+    order[other] = codecOrder[index]
+    codecOrder = order
+    codecMessage = ""
+  }
+  function applyCodecs() {
+    codecMessage = ""
+    applyCodecsProcess.command =
+        [dialerBin, "set-codecs", "--expected", savedCodecs.join(",")].concat(codecOrder)
+    applyCodecsProcess.running = true
   }
   function choices(devices) {
     return devices.map(function(d) {
@@ -80,6 +137,7 @@ Panel {
   function close() {
     root.controller.hide()
     root.showAudioSettings = false
+    root.showCodecSettings = false
     root.showLogs = false
   }
 
@@ -180,6 +238,7 @@ Panel {
 
   function loadAudioDevices() {
     if (!devicesProcess.running) {
+      devicesProcess.ringRevision = ringRevision
       devicesProcess.running = true
     }
   }
@@ -285,6 +344,7 @@ Panel {
   // Audio devices worker process
   Process {
     id: devicesProcess
+    property int ringRevision: 0
     running: false
     command: [root.dialerBin, "devices"]
     stdout: StdioCollector {
@@ -293,13 +353,61 @@ Panel {
       onStreamFinished: function() {
         try {
           var data = JSON.parse(devicesOut.text)
-          root.ringMode = data.ringer.mode
-          root.ringVolume = data.ringer.volume
+          root.ringTones = data.ring_tones || []
+          if (devicesProcess.ringRevision === root.ringRevision &&
+              !root.ringSavePending && !ringSaveProcess.running) {
+            root.ringMode = data.ringer.mode
+            root.ringVolume = data.ringer.volume
+            root.ringTone = data.ringer.tone || ""
+            root.ringToneToSave = ""
+          }
           root.audioInputs = data.inputs || []
           root.audioOutputs = data.outputs || []
           root.currentInput = data.selected_input || ""
           root.currentOutput = data.selected_output || ""
         } catch (e) {}
+      }
+    }
+  }
+
+  Process {
+    id: codecsProcess
+    command: [root.dialerBin, "codecs"]
+    stdout: StdioCollector {
+      id: codecsOut
+      waitForEnd: true
+      onStreamFinished: function() {
+        try {
+          var data = JSON.parse(codecsOut.text)
+          root.savedCodecs = data.codecs
+          root.codecOrder = data.codecs.slice()
+          root.codecsEditable = data.editable
+          root.codecMessage = data.message
+        } catch (e) {
+          root.codecsEditable = false
+          root.codecMessage = "Could not read codec settings."
+        }
+      }
+    }
+  }
+
+  Process {
+    id: applyCodecsProcess
+    stdout: StdioCollector {
+      id: applyCodecsOut
+      waitForEnd: true
+      onStreamFinished: function() {
+        try {
+          var result = JSON.parse(applyCodecsOut.text)
+          if (result.saved || result.applied) {
+            root.savedCodecs = root.codecOrder.slice()
+            root.codecApplyPending = !result.applied && !result.ok
+          }
+          root.codecMessage = result.message
+        } catch (e) {
+          root.codecMessage = "Could not confirm the codec change. Reload the settings before retrying."
+        }
+        root.refreshStatus()
       }
     }
   }
@@ -394,6 +502,7 @@ Panel {
             root.showLogs = !root.showLogs
             if (root.showLogs) {
               root.showAudioSettings = false
+              root.showCodecSettings = false
               root.loadLogs()
             }
           }
@@ -403,11 +512,12 @@ Panel {
         Button {
           iconText: ""
           text: ""
-          tooltipText: root.showAudioSettings ? "Show Dialpad" : "Audio Device Settings"
+          tooltipText: root.showAudioSettings ? "Show Dialpad" : "Audio Settings"
           selected: root.showAudioSettings
           fontSize: Style.font.caption
           onClicked: {
             root.showAudioSettings = !root.showAudioSettings
+            root.showCodecSettings = false
             if (root.showAudioSettings) {
               root.showLogs = false
               root.loadAudioDevices()
@@ -424,7 +534,8 @@ Panel {
           onClicked: {
             root.refreshStatus()
             if (root.showLogs) root.loadLogs()
-            if (root.showAudioSettings) root.loadAudioDevices()
+            if (root.showCodecSettings) root.loadCodecs()
+            else if (root.showAudioSettings) root.loadAudioDevices()
           }
         }
       }
@@ -435,17 +546,28 @@ Panel {
       ColumnLayout {
         Layout.fillWidth: true
         Layout.fillHeight: true
-        visible: root.showAudioSettings
+        visible: root.showAudioSettings && !root.showCodecSettings
         spacing: Style.space(8)
 
-        Text {
-
-          textFormat: Text.PlainText
-          text: "Audio Devices"
-          font.family: Style.font.family
-          font.pixelSize: Style.font.body
-          font.bold: true
-          color: ShellTheme.Color.foreground
+        RowLayout {
+          Layout.fillWidth: true
+          Text {
+            Layout.fillWidth: true
+            textFormat: Text.PlainText
+            text: "Audio Settings"
+            font.family: Style.font.family
+            font.pixelSize: Style.font.body
+            font.bold: true
+            color: ShellTheme.Color.foreground
+          }
+          Button {
+            text: "Codec Priority"
+            fontSize: Style.font.caption
+            onClicked: {
+              root.showCodecSettings = true
+              root.loadCodecs()
+            }
+          }
         }
 
         Dropdown {
@@ -478,6 +600,19 @@ Panel {
             {value: "default", label: "System default"}
           ]
           onChanged: function(mode) { root.ringMode = mode; root.saveRing() }
+        }
+
+        Dropdown {
+          Layout.fillWidth: true
+          Layout.minimumWidth: 0
+          label: "Ringtone"
+          value: root.ringTone
+          options: root.ringTones
+          onChanged: function(tone) {
+            root.ringTone = tone
+            root.ringToneToSave = tone
+            root.saveRing()
+          }
         }
 
         RowLayout {
@@ -514,12 +649,19 @@ Panel {
           Layout.fillWidth: true
           text: testRing.running ? "Testing…" : "Test Ringer"
           fontSize: Style.font.caption
-          onClicked: if (!testRing.running) { root.ringMessage = ""; testRing.running = true }
+          enabled: !testRing.running
+          onClicked: {
+            root.ringMessage = ""
+            testRing.command = root.ringCommand("test-ringer", root.ringTone)
+            testRing.running = true
+          }
         }
         Text {
+          Layout.fillWidth: true
           textFormat: Text.PlainText
           visible: root.ringMessage !== ""
           text: root.ringMessage
+          wrapMode: Text.Wrap
           color: ShellTheme.Color.warning
           font.pixelSize: Style.font.caption
         }
@@ -554,6 +696,97 @@ Panel {
           text: "Back to Dialpad"
           fontSize: Style.font.body
           onClicked: root.showAudioSettings = false
+        }
+      }
+
+      ColumnLayout {
+        Layout.fillWidth: true
+        Layout.fillHeight: true
+        visible: root.showAudioSettings && root.showCodecSettings
+        spacing: Style.space(8)
+
+        Text {
+          text: "Codec Priority"
+          font.family: Style.font.family
+          font.pixelSize: Style.font.body
+          font.bold: true
+          color: ShellTheme.Color.foreground
+        }
+
+        Flickable {
+          id: codecList
+          Layout.fillWidth: true
+          Layout.fillHeight: true
+          contentWidth: width
+          contentHeight: codecRows.implicitHeight
+          clip: true
+          boundsBehavior: Flickable.StopAtBounds
+          ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+
+          ColumnLayout {
+            id: codecRows
+            width: codecList.width - Style.space(8)
+            spacing: Style.space(6)
+
+            Repeater {
+              model: root.codecOrder
+
+              RowLayout {
+                id: codecRow
+                required property string modelData
+                required property int index
+                Layout.fillWidth: true
+
+                Text {
+                  Layout.fillWidth: true
+                  Layout.minimumWidth: 0
+                  textFormat: Text.PlainText
+                  text: codecRow.modelData
+                  elide: Text.ElideRight
+                  font.family: Style.font.family
+                  font.pixelSize: Style.font.caption
+                  color: ShellTheme.Color.foreground
+                }
+                Button {
+                  text: "Up"
+                  fontSize: Style.font.caption
+                  enabled: root.codecsEditable && !root.codecsBusy && codecRow.index > 0
+                  onClicked: root.moveCodec(codecRow.index, -1)
+                }
+                Button {
+                  text: "Down"
+                  fontSize: Style.font.caption
+                  enabled: root.codecsEditable && !root.codecsBusy && codecRow.index < root.codecOrder.length - 1
+                  onClicked: root.moveCodec(codecRow.index, 1)
+                }
+              }
+            }
+          }
+        }
+
+        Text {
+          Layout.fillWidth: true
+          textFormat: Text.PlainText
+          text: root.codecMessage || (root.isInCall ? "Wait for the call to end before applying." : "")
+          visible: text !== ""
+          wrapMode: Text.Wrap
+          font.pixelSize: Style.font.caption
+          color: ShellTheme.Color.foreground
+        }
+
+        Button {
+          Layout.fillWidth: true
+          text: applyCodecsProcess.running ? "Applying…" : "Apply (Restart SIP)"
+          fontSize: Style.font.caption
+          enabled: root.codecsEditable && !root.codecsBusy && !root.isInCall &&
+                   (root.codecsChanged || root.codecApplyPending)
+          onClicked: root.applyCodecs()
+        }
+        Button {
+          Layout.fillWidth: true
+          text: "Back to Audio Settings"
+          fontSize: Style.font.body
+          onClicked: root.showCodecSettings = false
         }
       }
 

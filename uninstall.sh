@@ -20,6 +20,7 @@ echo ""
 
 echo "[-] Stopping and disabling background services..."
 rm -f "$HOME/.local/share/omarchy-dialer/desk-chirp.wav"
+rm -f "$HOME/.local/share/omarchy-dialer/soft-bell.wav"
 systemctl --user disable --now baresip.service omarchy-dialer-monitor.service 2>/dev/null || true
 
 echo "[-] Removing systemd service files..."

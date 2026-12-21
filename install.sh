@@ -224,6 +224,7 @@ fi
 echo "[-] Installing the omarchy-dialer CLI to ~/.local/bin/..."
 mkdir -p "$HOME/.local/bin"
 install -Dm644 "$SCRIPT_DIR/sounds/desk-chirp.wav" "$HOME/.local/share/omarchy-dialer/desk-chirp.wav"
+install -Dm644 "$SCRIPT_DIR/sounds/soft-bell.wav" "$HOME/.local/share/omarchy-dialer/soft-bell.wav"
 install -m 755 "$SCRIPT_DIR/bin/omarchy-dialer" "$HOME/.local/bin/omarchy-dialer"
 
 if $UPGRADE; then

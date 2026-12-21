@@ -16,8 +16,11 @@ import argparse
 import getpass
 import select
 import tempfile
+import fcntl
+from pathlib import Path
 
 CONFIG_PATH = os.path.expanduser("~/.config/omarchy/sip.json")
+ACCOUNTS_PATH = Path("~/.baresip/accounts").expanduser()
 CALL_STATE_FILE = os.path.expanduser("~/.config/omarchy/sip_call_state.json")
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 4444
@@ -148,6 +151,15 @@ def is_service_running() -> bool:
         return False
 
 
+def verified_call_ids(reply):
+    data = reply.get("data") or ""
+    counts = re.findall(r"Active calls \((\d+)\)", data)
+    ids = re.findall(r"\[line \d+, id ([^\]]+)\]", data)
+    if reply.get("ok") and counts and sum(map(int, counts)) == len(ids):
+        return ids
+    return None
+
+
 def get_dialer_plugin_id() -> str:
     plugins_dir = os.path.expanduser("~/.config/omarchy/plugins")
     if os.path.isdir(plugins_dir):
@@ -239,19 +251,207 @@ def get_status():
     }
 
 
+def account_codec_field(accounts, config):
+    """Find the codec value for the dialer's configured SIP account."""
+    username, server = config.get("username"), config.get("server")
+    if not isinstance(username, str) or not username or not isinstance(server, str) or not server:
+        raise ValueError("Configure a SIP account before changing codec order")
+    port = config.get("port", 5060)
+    authorities = {f"{server}:{port}".casefold()}
+    if port == 5060:
+        authorities.add(server.casefold())
+
+    matches = []
+    offset = 0
+    for line in accounts.splitlines(keepends=True):
+        if not line.lstrip().startswith("#"):
+            # A display name can contain angle brackets inside quotes.
+            address = re.match(r'^(?:[^"<]|"(?:\\.|[^"\\])*")*<sips?:([^>]+)>', line, re.IGNORECASE)
+            if address:
+                userinfo, _, host = address[1].partition(";")[0].rpartition("@")
+                if userinfo.partition(":")[0] == username and host.casefold() in authorities:
+                    matches.append((line, address.end(), offset))
+        offset += len(line)
+    if len(matches) != 1:
+        raise ValueError("Could not identify a unique Baresip account for this dialer")
+
+    line, params_start, offset = matches[0]
+    # Ignore semicolons inside quotes and preserve the spans of address parameters.
+    params = line[params_start:]
+    separators = []
+    for token in re.finditer(r'"(?:\\.|[^"\\])*"|[";]', params):
+        if token[0] == '"':
+            raise ValueError("The Baresip account has an unmatched quote")
+        if token[0] == ";":
+            separators.append(token.end())
+    fields = []
+    for start, end in zip(separators, [pos - 1 for pos in separators[1:]] + [len(params)]):
+        key, assignment, raw_value = params[start:end].partition("=")
+        if key.strip().casefold() == "audio_codecs":
+            if not assignment:
+                raise ValueError("The account's audio_codecs format is unsupported")
+            value_start = start + len(key) + 1
+            fields.append((value_start + len(raw_value) - len(raw_value.lstrip()),
+                           value_start + len(raw_value.rstrip())))
+    if not fields:
+        raise ValueError("Baresip defaults (all available codecs)")
+    if len(fields) != 1:
+        raise ValueError("The Baresip account has more than one audio_codecs setting")
+    start, end = fields[0]
+    codecs = params[start:end].split(",")
+    valid_codec = r"[A-Za-z0-9][A-Za-z0-9_.+-]*(?:/[1-9][0-9]*(?:/[1-9][0-9]*)?)?"
+    if any(not re.fullmatch(valid_codec, codec) for codec in codecs):
+        raise ValueError("The account's audio_codecs format is unsupported")
+    if len({codec.casefold() for codec in codecs}) != len(codecs):
+        raise ValueError("The account's codec list contains duplicate entries")
+    return codecs, offset + params_start + start, offset + params_start + end
+
+
+def read_account_codecs(path):
+    accounts = path.read_bytes().decode("utf-8", errors="surrogateescape")
+    config = load_sip_config()
+    codecs, start, end = account_codec_field(accounts, config if isinstance(config, dict) else {})
+    return accounts, codecs, start, end
+
+
+def cmd_codecs():
+    try:
+        _, codecs, _, _ = read_account_codecs(ACCOUNTS_PATH)
+        result = {"codecs": codecs, "editable": True, "message": ""}
+    except OSError:
+        result = {"codecs": [], "editable": False, "message": "Could not read the Baresip accounts file"}
+    except ValueError as exc:
+        result = {"codecs": [], "editable": False, "message": str(exc)}
+    print(json.dumps(result))
+    return 0
+
+
+def check_codec_apply():
+    """Return whether Baresip is running and can be restarted for a codec change."""
+    state = subprocess.run(
+        ["systemctl", "--user", "is-active", "baresip.service"],
+        capture_output=True, text=True, timeout=5,
+    ).stdout.strip()
+    if state in ("inactive", "failed"):
+        return False
+    if state != "active":
+        raise ValueError("Could not verify that Baresip is idle")
+    ids = verified_call_ids(BaresipClient().send_command("listcalls"))
+    if ids is None:
+        raise ValueError("Could not verify that Baresip is idle")
+    if ids:
+        raise ValueError("Wait for all calls to end before applying codec order")
+    return True
+
+
+def write_account_codecs(path, original, updated):
+    temp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as output:
+            temp_path = output.name
+            output.write(updated.encode("utf-8", errors="surrogateescape"))
+        if path.read_bytes() != original.encode("utf-8", errors="surrogateescape"):
+            raise ValueError("The Baresip accounts file changed. Reload the codec order and try again")
+        os.replace(temp_path, path)
+        temp_path = None
+    finally:
+        if temp_path:
+            os.unlink(temp_path)
+
+
+def set_codec_order(requested, expected):
+    path = ACCOUNTS_PATH.resolve(strict=True)
+    # Serialize changes and restarts from dialer processes without locking the
+    # accounts inode, which changes when the file is replaced.
+    directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(directory, fcntl.LOCK_EX)
+        accounts, current, start, end = read_account_codecs(path)
+        if expected is not None and expected != ",".join(current):
+            raise ValueError("The codec order changed. Reload the codec order and try again")
+        if sorted(requested) != sorted(current):
+            raise ValueError("Reorder the codecs already configured for this account")
+        running = check_codec_apply()
+        if requested != current:
+            updated = accounts[:start] + ",".join(requested) + accounts[end:]
+            write_account_codecs(path, accounts, updated)
+        if not running:
+            return True, True, False, "Codec order saved. It takes effect when Baresip starts"
+        try:
+            if not check_codec_apply():
+                return True, True, False, "Codec order saved. It takes effect when Baresip starts"
+            subprocess.run(
+                ["systemctl", "--user", "restart", "baresip.service"],
+                capture_output=True, check=True, timeout=10,
+            )
+            client = BaresipClient(timeout=0.5)
+            for _ in range(10):
+                if verified_call_ids(client.send_command("listcalls")) is not None:
+                    return True, True, True, "Codec order applied"
+                time.sleep(0.2)
+        except ValueError as exc:
+            return False, True, False, f"Codec order saved. {exc}"
+        except (OSError, subprocess.SubprocessError):
+            return False, True, False, "Codec order saved, but Baresip could not restart"
+        return False, True, False, "Codec order saved, but Baresip did not respond after restart"
+    finally:
+        os.close(directory)
+
+
+def cmd_set_codecs(args):
+    try:
+        ok, saved, applied, message = set_codec_order(args.codecs, args.expected)
+    except ValueError as exc:
+        ok, saved, applied, message = False, False, False, str(exc)
+    except (OSError, subprocess.SubprocessError):
+        ok, saved, applied, message = False, False, False, "Could not save codec order"
+    print(json.dumps({"ok": ok, "saved": saved, "applied": applied, "message": message}))
+    return 0 if ok else 1
+
+
 RINGER_PATH = os.path.join(os.path.dirname(CONFIG_PATH), "sip_ringer.json")
 RING_MODES = ("both", "speaker", "headset", "default")
+DEFAULT_RING_TONE = "desk-chirp"
+RING_TONES = {
+    DEFAULT_RING_TONE: ("Desk Chirp", "~/.local/share/omarchy-dialer/desk-chirp.wav"),
+    "soft-bell": ("Soft Bell", "~/.local/share/omarchy-dialer/soft-bell.wav"),
+    "baresip": ("Baresip Ring", "/usr/share/baresip/ring.wav"),
+}
+
+
+def ring_tone_path(tone):
+    return os.path.expanduser(RING_TONES[tone][1])
+
+
+def available_ring_tones():
+    tones = []
+    for tone, (label, _) in RING_TONES.items():
+        path = ring_tone_path(tone)
+        if os.path.isfile(path) and os.access(path, os.R_OK):
+            tones.append({"value": tone, "label": label})
+    return tones
+
+
+def resolve_ring_tone(tone):
+    choices = available_ring_tones()
+    for option in choices:
+        if option["value"] == tone:
+            return tone
+    return choices[0]["value"] if choices else DEFAULT_RING_TONE
 
 
 def ring_settings():
+    settings = {"mode": "both", "volume": 65}
+    tone = DEFAULT_RING_TONE
     try:
         with open(RINGER_PATH) as f:
             data = json.load(f)
         if data["mode"] in RING_MODES and 0 <= data["volume"] <= 100:
-            return data
+            settings = data
+            tone = data.get("tone", DEFAULT_RING_TONE)
     except (OSError, ValueError, TypeError, KeyError):
         pass
-    return {"mode": "both", "volume": 65}
+    return {**settings, "tone": tone if isinstance(tone, str) and tone in RING_TONES else DEFAULT_RING_TONE}
 
 
 def ring_targets(mode):
@@ -274,9 +474,7 @@ def ring_targets(mode):
 
 
 def play_ring(settings):
-    tone = os.path.expanduser("~/.local/share/omarchy-dialer/desk-chirp.wav")
-    if not os.path.isfile(tone):
-        tone = "/usr/share/baresip/ring.wav"
+    tone = ring_tone_path(resolve_ring_tone(settings.get("tone", DEFAULT_RING_TONE)))
     players = []
     for sink in ring_targets(settings["mode"]):
         players.append(subprocess.Popen([
@@ -287,9 +485,13 @@ def play_ring(settings):
 
 
 def cmd_ringer(args):
-    settings = {"mode": args.mode, "volume": args.volume}
     if not 0 <= args.volume <= 100:
         return 1
+    if args.tone and args.tone not in {item["value"] for item in available_ring_tones()}:
+        print("The selected ringtone is unavailable.", file=sys.stderr)
+        return 1
+    settings = ring_settings()
+    settings.update(mode=args.mode, volume=args.volume, tone=args.tone or settings["tone"])
     if args.command == "test-ringer":
         players = play_ring(settings)
         results = [p.wait() for p in players]
@@ -378,8 +580,11 @@ def list_audio_devices():
             "is_default": src.get("state") == "RUNNING" or (name == sel_input)
         })
 
+    ringer = ring_settings()
+    ringer["tone"] = resolve_ring_tone(ringer["tone"])
     return {
-        "ringer": ring_settings(),
+        "ringer": ringer,
+        "ring_tones": available_ring_tones(),
         "inputs": inputs,
         "outputs": outputs,
         "selected_input": sel_input or (inputs[0]["name"] if inputs else ""),
@@ -503,11 +708,10 @@ def cmd_hangup(args):
 
     def calls():
         reply = client.send_command("listcalls")
-        data = reply.get("data") or ""
-        counts = re.findall(r"Active calls \((\d+)\)", data)
-        ids = re.findall(r"\[line \d+, id ([^\]]+)\]", data)
-        if not reply.get("ok") or not counts or sum(map(int, counts)) != len(ids):
+        ids = verified_call_ids(reply)
+        if ids is None:
             return None, None
+        data = reply.get("data") or ""
         selected = re.search(r"^> +\[line \d+, id ([^\]]+)\]", data, re.M)
         return ids, selected.group(1) if selected else None
 
@@ -735,6 +939,11 @@ def main():
     p_status = subparsers.add_parser("status", help="Get SIP registration and call status")
     p_status.add_argument("--json", action="store_true", default=True, help="Output JSON format")
 
+    subparsers.add_parser("codecs", help="Read the configured audio codec order")
+    p_codecs = subparsers.add_parser("set-codecs", help="Set and apply the audio codec order")
+    p_codecs.add_argument("--expected", help="Previously read, comma-separated codec order")
+    p_codecs.add_argument("codecs", nargs="+")
+
     # Devices
     subparsers.add_parser("devices", help="List available audio input and output devices")
 
@@ -747,6 +956,7 @@ def main():
         ring = subparsers.add_parser(action)
         ring.add_argument("mode", choices=RING_MODES)
         ring.add_argument("volume", type=int)
+        ring.add_argument("--tone", choices=RING_TONES, help="Ringtone to use")
 
     # Test audio
     subparsers.add_parser("test-audio", help="Play test chime through selected output device")
@@ -793,6 +1003,10 @@ def main():
     if args.command in ["status"]:
         print(json.dumps(get_status(), indent=2))
         return 0
+    elif args.command == "codecs":
+        return cmd_codecs()
+    elif args.command == "set-codecs":
+        return cmd_set_codecs(args)
     elif args.command in ["devices"]:
         return cmd_devices(args)
     elif args.command in ["set-device"]:

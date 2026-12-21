@@ -32,7 +32,9 @@ The installer installs `baresip`, `libpulse`, `jq`, and `python` if they're miss
 
 This fork of [max38tech/omarchy-sip-dialer](https://github.com/max38tech/omarchy-sip-dialer) keeps the SIP command line, user services and Omarchy Shell widget together. It adds confirmed hang-up, separate incoming ringer outputs and volume, and a synthesized desk-phone ringtone.
 
-The audio drawer has selectors for call audio and the incoming ringer, plus a **Test Ringer** button. Incoming calls ring on available built-in speakers and a headset by default at 65%. New accounts offer G.722, G.711 A-law and G.711 μ-law in that order. Enable STUN only if your provider supplies a working STUN server.
+The Audio drawer has selectors for call audio, ringer output and ringtone. Use **Test Ringer** to preview Desk Chirp or Soft Bell at the selected volume and output. Incoming calls ring on available built-in speakers and a headset by default at 65%. Enable STUN only if your provider supplies a working STUN server.
+
+Open **Audio → Codec Priority** to reorder the codecs configured for your SIP account. New accounts offer G.722, G.711 A-law and G.711 μ-law in that order. Select **Apply (Restart SIP)** while idle to save the order and restart Baresip. Accounts using Baresip's automatic codec list display that setting in the panel.
 
 For an existing dialler, run `./install.sh --upgrade` while idle. It preserves the SIP account, codec and STUN settings, selected devices and ringer preferences. It configures the monitor as the incoming ringtone player and restarts the dialler services.
 
