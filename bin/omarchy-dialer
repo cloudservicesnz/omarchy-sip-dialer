@@ -226,6 +226,7 @@ def get_status():
         "extension": config.get("extension", ""),
         "server": config.get("server", ""),
         "username": config.get("username", ""),
+        "calls_verified": bool(calls_resp.get("ok") and re.search(r"Active calls \(\d+\)", calls_data)),
         "calls_count": calls_count,
         "active_call": active_peer,
         "call_phase": last_phase if calls_count > 0 else ("ended" if recent_event else "idle"),
@@ -376,20 +377,48 @@ def cmd_dial(args):
 
 def cmd_hangup(args):
     client = BaresipClient()
-    res = client.send_command("hangup")
-    save_call_state({
-        "phase": "ended",
-        "dest": "",
-        "message": "Call terminated",
-        "timestamp": int(time.time()),
-        "error": None
-    })
-    if res.get("ok"):
-        print("Call terminated")
-        return 0
-    else:
-        print(f"Failed to hangup: {res.get('data') or res.get('error')}", file=sys.stderr)
+
+    def calls():
+        reply = client.send_command("listcalls")
+        data = reply.get("data") or ""
+        counts = re.findall(r"Active calls \((\d+)\)", data)
+        ids = re.findall(r"\[line \d+, id ([^\]]+)\]", data)
+        if not reply.get("ok") or not counts or sum(map(int, counts)) != len(ids):
+            return None, None
+        selected = re.search(r"^> +\[line \d+, id ([^\]]+)\]", data, re.M)
+        return ids, selected.group(1) if selected else None
+
+    def fail(message):
+        save_call_state(dict(phase="error", dest="", message=message,
+                             timestamp=int(time.time()), error=message))
+        print(message, file=sys.stderr)
         return 1
+
+    ids, selected = calls()
+    if ids is None:
+        return fail("Cannot check active calls. Please retry.")
+    if not ids:
+        print("No active call")
+        return 0
+    if len(ids) > 1 and not selected:
+        return fail("No call selected. Check active calls.")
+    target = selected or ids[0]
+    client.send_command("hangup", target)
+    # Only retry the original call. A new call may arrive during teardown.
+    for attempt in range(10):
+        remaining, _ = calls()
+        if remaining is None:
+            return fail("Cannot confirm hang-up. Check call status.")
+        if target not in remaining:
+            if not remaining:
+                save_call_state(dict(phase="ended", dest="", message="Call terminated",
+                                     timestamp=int(time.time()), error=None))
+            print("Call terminated")
+            return 0
+        if attempt == 4:
+            client.send_command("hangup", target)
+        time.sleep(0.1)
+    return fail("Call still active. Retry hang-up.")
 
 
 def cmd_answer(args):

@@ -64,21 +64,45 @@ Panel {
 
   function dial(number) {
     var target = (number || dialNumber).trim()
-    if (!target) return
-    Quickshell.execDetached([root.dialerBin, "dial", target])
+    if (!target || isInCall || dialProcess.running || hangupProcess.running) return
+    root.endFailed = false
+    dialProcess.command = [root.dialerBin, "dial", target]
+    dialProcess.running = true
     root.callState = "calling"
     root.activeCall = target
     root.callSeconds = 0
-    Qt.callLater(refreshStatus)
-    loadRecents()
   }
 
+  property bool endPending: false
+  property bool endFailed: false
+
   function hangup() {
-    Quickshell.execDetached([root.dialerBin, "hangup"])
-    root.callState = "idle"
-    root.activeCall = ""
-    root.callSeconds = 0
-    Qt.callLater(refreshStatus)
+    if (endPending || hangupProcess.running) return
+    endFailed = false
+    endPending = true
+    if (!dialProcess.running) hangupProcess.running = true
+  }
+
+  Process {
+    id: dialProcess
+    onExited: function(code) {
+      if (root.endPending && code === 0) hangupProcess.running = true
+      else {
+        root.endPending = false
+        root.refreshStatus()
+      }
+      root.loadRecents()
+    }
+  }
+
+  Process {
+    id: hangupProcess
+    command: [root.dialerBin, "hangup"]
+    onExited: function(code) {
+      root.endFailed = code !== 0
+      root.endPending = false
+      root.refreshStatus()
+    }
   }
 
   function answer() {
@@ -188,6 +212,14 @@ Panel {
         try {
           var data = JSON.parse(statusOut.text)
           root.registered = data.registered === true
+          if (dialProcess.running || root.endPending) return
+          if (data.calls_count === 0 && data.calls_verified === true) {
+            root.activeCall = ""
+            root.callSeconds = 0
+            root.endFailed = false
+          } else if (root.isInCall && !data.calls_verified && data.service_active) {
+            return
+          }
           root.callState = data.state || "idle"
           root.extension = data.extension || ""
           root.server = data.server || ""
@@ -878,7 +910,7 @@ Panel {
               }
 
               Text {
-                text: "End Call"
+                text: root.endPending ? "Ending…" : (root.endFailed ? "Retry hang-up" : "End Call")
                 font.family: Style.font.family
                 font.pixelSize: Style.font.body
                 font.bold: true
