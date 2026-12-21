@@ -30,12 +30,18 @@ The installer installs `baresip`, `libpulse`, `jq`, and `python` if they're miss
 
 ## Install
 
+This fork of [max38tech/omarchy-sip-dialer](https://github.com/max38tech/omarchy-sip-dialer) keeps the SIP command line, user services and Omarchy Shell widget together. It adds confirmed hang-up, separate incoming ringer outputs and volume, and a synthesized desk-phone ringtone.
+
+The audio drawer has selectors for call audio and the incoming ringer, plus a **Test Ringer** button. Incoming calls ring on available built-in speakers and a headset by default at 65%. New accounts offer G.722, G.711 A-law and G.711 μ-law in that order. Enable STUN only if your provider supplies a working STUN server.
+
+For an existing dialler, run `./install.sh --upgrade` while idle. It preserves the SIP account, codec and STUN settings, selected devices and ringer preferences. It configures the monitor as the incoming ringtone player and restarts the dialler services.
+
 Choose one of two ways. Both run the same `install.sh`.
 
 ### Option A: Installer (no AI agent)
 
 ```bash
-git clone https://github.com/max38tech/omarchy-sip-dialer.git
+git clone https://github.com/cloudservicesnz/omarchy-sip-dialer.git
 cd omarchy-sip-dialer
 ./install.sh
 ```
@@ -48,7 +54,7 @@ The installer asks for each value. Press Enter to accept a default in `[brackets
 4. Password (typed in without echoing)
 5. Transport: `udp`, `tcp`, or `tls` (default `udp`)
 6. Port (default `5060`)
-7. STUN server (default `<server>:3478`)
+7. STUN server (optional, blank disables it)
 
 When it finishes, it prints whether the PBX accepted registration. If it did not, the output shows the relevant log lines.
 
@@ -128,7 +134,7 @@ This stops the services and removes the CLI, widget, launcher entry, top-bar pla
 - **Not registered:** `omarchy-dialer status`, then `journalctl --user -u baresip.service -n 50 --no-pager`. Check the password, transport, and port first.
 - **Connected but no audio (`0 bit/s RX`):** the NAT modules must load before `account.so`. The shipped config already does this. Don't reorder `config/baresip.config.template`.
 - **Widget not in the bar:** run `omarchy-shell shell rescanPlugins`, then `omarchy-plugin-enable <user>.dialer right --index 0`.
-- **Re-running the installer:** safe. It updates your settings and keeps the audio devices you picked.
+- **Updating an existing install:** use `./install.sh --upgrade` to retain account and audio settings.
 
 ---
 

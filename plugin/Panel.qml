@@ -4,6 +4,7 @@ import QtQuick.Layouts
 import Quickshell
 import Quickshell.Io
 import qs.Commons
+import qs.Commons as ShellTheme
 import qs.Ui
 
 Panel {
@@ -23,6 +24,9 @@ Panel {
   property string server: ""
   property string dialNumber: ""
   property int callSeconds: 0
+  property bool connectedAudioCall: false
+  property bool ringing: false
+  readonly property string callLabel: connectedAudioCall ? "Connected" : (ringing ? "Ringing" : "Connecting")
   property var recentList: []
 
   // Drawer states
@@ -35,6 +39,28 @@ Panel {
   // Audio settings state
   property var audioInputs: []
   property var audioOutputs: []
+  property string ringMode: "both"
+  property int ringVolume: 65
+  property string ringMessage: ""
+  function saveRing() {
+    ringMessage = ""
+    saveRingTimer.restart()
+  }
+  Timer {
+    id: saveRingTimer
+    interval: 120
+    onTriggered: Quickshell.execDetached([root.dialerBin, "set-ringer", root.ringMode, String(root.ringVolume)])
+  }
+  Process {
+    id: testRing
+    command: [root.dialerBin, "test-ringer", root.ringMode, String(root.ringVolume)]
+    onExited: function(code) { root.ringMessage = code === 0 ? "" : "Check the selected ringer device" }
+  }
+  function choices(devices) {
+    return devices.map(function(d) {
+      return {value: d.name, label: d.description.replace(/^.*High Definition Audio /, "")}
+    })
+  }
   property string currentInput: ""
   property string currentOutput: ""
 
@@ -64,21 +90,47 @@ Panel {
 
   function dial(number) {
     var target = (number || dialNumber).trim()
-    if (!target) return
-    Quickshell.execDetached([root.dialerBin, "dial", target])
+    if (!target || isInCall || dialProcess.running || hangupProcess.running) return
+    root.endFailed = false
+    dialProcess.command = [root.dialerBin, "dial", target]
+    dialProcess.running = true
+    root.connectedAudioCall = false
+    root.ringing = false
     root.callState = "calling"
     root.activeCall = target
     root.callSeconds = 0
-    Qt.callLater(refreshStatus)
-    loadRecents()
   }
 
+  property bool endPending: false
+  property bool endFailed: false
+
   function hangup() {
-    Quickshell.execDetached([root.dialerBin, "hangup"])
-    root.callState = "idle"
-    root.activeCall = ""
-    root.callSeconds = 0
-    Qt.callLater(refreshStatus)
+    if (endPending || hangupProcess.running) return
+    endFailed = false
+    endPending = true
+    if (!dialProcess.running) hangupProcess.running = true
+  }
+
+  Process {
+    id: dialProcess
+    onExited: function(code) {
+      if (root.endPending && code === 0) hangupProcess.running = true
+      else {
+        root.endPending = false
+        root.refreshStatus()
+      }
+      root.loadRecents()
+    }
+  }
+
+  Process {
+    id: hangupProcess
+    command: [root.dialerBin, "hangup"]
+    onExited: function(code) {
+      root.endFailed = code !== 0
+      root.endPending = false
+      root.refreshStatus()
+    }
   }
 
   function answer() {
@@ -171,7 +223,7 @@ Panel {
   // Call duration timer
   Timer {
     interval: 1000
-    running: root.isInCall
+    running: root.isInCall && root.connectedAudioCall
     repeat: true
     onTriggered: root.callSeconds += 1
   }
@@ -188,6 +240,16 @@ Panel {
         try {
           var data = JSON.parse(statusOut.text)
           root.registered = data.registered === true
+          if (dialProcess.running || root.endPending) return
+          if (data.calls_count === 0 && data.calls_verified === true) {
+            root.activeCall = ""
+            root.callSeconds = 0
+            root.endFailed = false
+          } else if (root.isInCall && !data.calls_verified && data.service_active) {
+            return
+          }
+          root.connectedAudioCall = data.connected === true
+          root.ringing = data.ringing === true
           root.callState = data.state || "idle"
           root.extension = data.extension || ""
           root.server = data.server || ""
@@ -231,6 +293,8 @@ Panel {
       onStreamFinished: function() {
         try {
           var data = JSON.parse(devicesOut.text)
+          root.ringMode = data.ringer.mode
+          root.ringVolume = data.ringer.volume
           root.audioInputs = data.inputs || []
           root.audioOutputs = data.outputs || []
           root.currentInput = data.selected_input || ""
@@ -274,10 +338,12 @@ Panel {
         spacing: Style.space(8)
 
         Text {
+
+          textFormat: Text.PlainText
           text: "󰏲"
           font.family: Style.font.family
           font.pixelSize: Style.font.title
-          color: root.isInCall ? "#22c55e" : Color.accent
+          color: root.isInCall ? "#22c55e" : ShellTheme.Color.accent
         }
 
         ColumnLayout {
@@ -285,11 +351,13 @@ Panel {
           spacing: 1
 
           Text {
+
+            textFormat: Text.PlainText
             text: "SIP Softphone"
             font.family: Style.font.family
             font.pixelSize: Style.font.body
             font.bold: true
-            color: Color.foreground
+            color: ShellTheme.Color.foreground
           }
 
           RowLayout {
@@ -303,12 +371,14 @@ Panel {
             }
 
             Text {
+
+              textFormat: Text.PlainText
               text: root.isInCall 
-                ? ("In Call (" + root.formatTime(root.callSeconds) + ")")
+                ? (root.connectedAudioCall ? "In Call (" + root.formatTime(root.callSeconds) + ")" : root.callLabel)
                 : (root.registered ? ("Ext " + (root.extension ? root.extension : "SIP") + " • Connected") : "Offline")
               font.family: Style.font.family
               font.pixelSize: Style.font.caption
-              color: Qt.darker(Color.foreground, 1.4)
+              color: Qt.darker(ShellTheme.Color.foreground, 1.4)
             }
           }
         }
@@ -369,135 +439,89 @@ Panel {
         spacing: Style.space(8)
 
         Text {
+
+          textFormat: Text.PlainText
           text: "Audio Devices"
           font.family: Style.font.family
           font.pixelSize: Style.font.body
           font.bold: true
-          color: Color.foreground
+          color: ShellTheme.Color.foreground
         }
 
-        // Microphone Section
-        Text {
-          text: "󰍬 Microphone (Input)"
-          font.family: Style.font.family
-          font.pixelSize: Style.font.caption
-          font.bold: true
-          color: Color.accent
+        Dropdown {
+          Layout.fillWidth: true
+          Layout.minimumWidth: 0
+          label: "Microphone"
+          value: root.currentInput
+          options: root.choices(root.audioInputs)
+          onChanged: function(name) { root.setAudioInput(name) }
         }
 
-        Repeater {
-          model: root.audioInputs
+        Dropdown {
+          Layout.fillWidth: true
+          Layout.minimumWidth: 0
+          label: "Call audio"
+          value: root.currentOutput
+          options: root.choices(root.audioOutputs)
+          onChanged: function(name) { root.setAudioOutput(name) }
+        }
 
-          delegate: Rectangle {
+        Dropdown {
+          Layout.fillWidth: true
+          Layout.minimumWidth: 0
+          label: "Incoming ringer"
+          value: root.ringMode
+          options: [
+            {value: "both", label: "Laptop speakers + headset"},
+            {value: "speaker", label: "Laptop speakers only"},
+            {value: "headset", label: "Headset only"},
+            {value: "default", label: "System default"}
+          ]
+          onChanged: function(mode) { root.ringMode = mode; root.saveRing() }
+        }
+
+        RowLayout {
+          Layout.fillWidth: true
+          Text {
+            textFormat: Text.PlainText
+            text: "Ringer volume"
+            font.family: Style.font.family
+            font.pixelSize: Style.font.caption
+            color: ShellTheme.Color.foreground
+          }
+          PanelSlider {
             Layout.fillWidth: true
-            height: Style.space(34)
-            radius: Style.cornerRadius
-            color: (root.currentInput === modelData.name) 
-              ? Style.selectedFillFor(Color.foreground, Color.accent)
-              : (inMouse.containsMouse ? Style.hoverFillFor(Color.foreground, Color.accent) : "transparent")
-            border.width: 1
-            border.color: (root.currentInput === modelData.name) ? Color.accent : Color.popups.border
-
-            RowLayout {
-              anchors.fill: parent
-              anchors.leftMargin: Style.space(8)
-              anchors.rightMargin: Style.space(8)
-
-              Text {
-                text: root.currentInput === modelData.name ? "✓" : " "
-                font.family: Style.font.family
-                font.pixelSize: Style.font.body
-                color: Color.accent
-                font.bold: true
-              }
-
-              Text {
-                text: modelData.description
-                font.family: Style.font.family
-                font.pixelSize: Style.font.caption
-                color: Color.foreground
-                Layout.fillWidth: true
-                elide: Text.ElideRight
-              }
-
-              Text {
-                text: modelData.volume
-                font.family: Style.font.family
-                font.pixelSize: Style.font.caption
-                color: Qt.darker(Color.foreground, 1.5)
-              }
-            }
-
-            MouseArea {
-              id: inMouse
-              anchors.fill: parent
-              hoverEnabled: true
-              cursorShape: Qt.PointingHandCursor
-              onClicked: root.setAudioInput(modelData.name)
-            }
+            Layout.minimumWidth: 0
+            Layout.preferredWidth: Style.space(120)
+            minimum: 0
+            maximum: 100
+            integer: true
+            step: 1
+            value: root.ringVolume
+            onMoved: function(v) { root.ringVolume = Math.round(v); root.saveRing() }
+            onReleased: function(v) { root.ringVolume = Math.round(v); root.saveRing() }
+          }
+          Text {
+            textFormat: Text.PlainText
+            text: root.ringVolume + "%"
+            font.family: Style.font.family
+            font.pixelSize: Style.font.caption
+            color: ShellTheme.Color.foreground
           }
         }
 
-        // Speaker / Output Section
-        Text {
-          text: "󰕾 Speaker / Headset (Output)"
-          font.family: Style.font.family
-          font.pixelSize: Style.font.caption
-          font.bold: true
-          color: Color.accent
+        Button {
+          Layout.fillWidth: true
+          text: testRing.running ? "Testing…" : "Test Ringer"
+          fontSize: Style.font.caption
+          onClicked: if (!testRing.running) { root.ringMessage = ""; testRing.running = true }
         }
-
-        Repeater {
-          model: root.audioOutputs
-
-          delegate: Rectangle {
-            Layout.fillWidth: true
-            height: Style.space(34)
-            radius: Style.cornerRadius
-            color: (root.currentOutput === modelData.name) 
-              ? Style.selectedFillFor(Color.foreground, Color.accent)
-              : (outMouse.containsMouse ? Style.hoverFillFor(Color.foreground, Color.accent) : "transparent")
-            border.width: 1
-            border.color: (root.currentOutput === modelData.name) ? Color.accent : Color.popups.border
-
-            RowLayout {
-              anchors.fill: parent
-              anchors.leftMargin: Style.space(8)
-              anchors.rightMargin: Style.space(8)
-
-              Text {
-                text: root.currentOutput === modelData.name ? "✓" : " "
-                font.family: Style.font.family
-                font.pixelSize: Style.font.body
-                color: Color.accent
-                font.bold: true
-              }
-
-              Text {
-                text: modelData.description
-                font.family: Style.font.family
-                font.pixelSize: Style.font.caption
-                color: Color.foreground
-                Layout.fillWidth: true
-                elide: Text.ElideRight
-              }
-
-              Text {
-                text: modelData.volume
-                font.family: Style.font.family
-                font.pixelSize: Style.font.caption
-                color: Qt.darker(Color.foreground, 1.5)
-              }
-            }
-
-            MouseArea {
-              id: outMouse
-              anchors.fill: parent
-              hoverEnabled: true
-              cursorShape: Qt.PointingHandCursor
-              onClicked: root.setAudioOutput(modelData.name)
-            }
-          }
+        Text {
+          textFormat: Text.PlainText
+          visible: root.ringMessage !== ""
+          text: root.ringMessage
+          color: ShellTheme.Color.warning
+          font.pixelSize: Style.font.caption
         }
 
         Item { Layout.fillHeight: true }
@@ -545,11 +569,12 @@ Panel {
         RowLayout {
           Layout.fillWidth: true
           Text {
+            textFormat: Text.PlainText
             text: "SIP & Engine Logs"
             font.family: Style.font.family
             font.pixelSize: Style.font.body
             font.bold: true
-            color: Color.foreground
+            color: ShellTheme.Color.foreground
             Layout.fillWidth: true
           }
 
@@ -565,9 +590,9 @@ Panel {
           Layout.fillWidth: true
           Layout.fillHeight: true
           radius: Style.cornerRadius
-          color: Style.controlFill(false, false, Color.foreground, Color.accent)
+          color: Style.controlFill(false, false, ShellTheme.Color.foreground, ShellTheme.Color.accent)
           border.width: 1
-          border.color: Color.popups.border
+          border.color: ShellTheme.Color.popups.border
 
           Flickable {
             id: logFlick
@@ -589,7 +614,7 @@ Panel {
               wrapMode: TextEdit.WrapAnywhere
               font.family: "monospace"
               font.pixelSize: Style.space(9)
-              color: Color.foreground
+              color: ShellTheme.Color.foreground
             }
           }
         }
@@ -628,15 +653,19 @@ Panel {
             anchors.rightMargin: Style.space(10)
 
             Text {
-              text: "󰄬 Connected: " + (root.activeCall || root.dialNumber)
+
+              textFormat: Text.PlainText
+              text: root.callLabel + " · " + (root.activeCall || root.dialNumber)
               font.family: Style.font.family
               font.pixelSize: Style.font.body
-              color: Color.foreground
+              color: ShellTheme.Color.foreground
               Layout.fillWidth: true
               elide: Text.ElideRight
             }
 
             Text {
+
+              textFormat: Text.PlainText
               text: root.formatTime(root.callSeconds)
               font.family: Style.font.family
               font.pixelSize: Style.font.body
@@ -663,6 +692,8 @@ Panel {
             spacing: Style.space(6)
 
             Text {
+
+              textFormat: Text.PlainText
               text: root.isError ? "⚠" : "ℹ"
               font.family: Style.font.family
               font.pixelSize: Style.font.body
@@ -671,10 +702,12 @@ Panel {
             }
 
             Text {
+
+              textFormat: Text.PlainText
               text: root.lastMessage
               font.family: Style.font.family
               font.pixelSize: Style.font.caption
-              color: Color.foreground
+              color: ShellTheme.Color.foreground
               Layout.fillWidth: true
               elide: Text.ElideRight
             }
@@ -697,9 +730,9 @@ Panel {
           Layout.fillWidth: true
           height: Style.space(42)
           radius: Style.cornerRadius
-          color: Style.controlFill(false, false, Color.foreground, Color.accent)
+          color: Style.controlFill(false, false, ShellTheme.Color.foreground, ShellTheme.Color.accent)
           border.width: 1
-          border.color: Color.popups.border
+          border.color: ShellTheme.Color.popups.border
 
           RowLayout {
             anchors.fill: parent
@@ -714,18 +747,20 @@ Panel {
               font.family: Style.font.family
               font.pixelSize: Style.font.title
               font.bold: true
-              color: Color.foreground
+              color: ShellTheme.Color.foreground
               selectByMouse: true
               clip: true
               onTextChanged: root.dialNumber = text
               onAccepted: root.dial(root.dialNumber)
 
               Text {
+
+                textFormat: Text.PlainText
                 visible: numberInput.text === ""
                 text: "Enter number or ext..."
                 font.family: Style.font.family
                 font.pixelSize: Style.font.body
-                color: Qt.darker(Color.foreground, 1.8)
+                color: Qt.darker(ShellTheme.Color.foreground, 1.8)
                 anchors.verticalCenter: parent.verticalCenter
               }
             }
@@ -777,30 +812,34 @@ Panel {
               Layout.fillWidth: true
               height: Style.space(46)
               radius: Style.cornerRadius
-              color: padMouse.pressed ? Style.pressedFillFor(Color.foreground, Color.accent)
-                    : (padMouse.containsMouse ? Style.hoverFillFor(Color.foreground, Color.accent) : "transparent")
+              color: padMouse.pressed ? Style.pressedFillFor(ShellTheme.Color.foreground, ShellTheme.Color.accent)
+                    : (padMouse.containsMouse ? Style.hoverFillFor(ShellTheme.Color.foreground, ShellTheme.Color.accent) : "transparent")
               border.width: 1
-              border.color: Color.popups.border
+              border.color: ShellTheme.Color.popups.border
 
               ColumnLayout {
                 anchors.centerIn: parent
                 spacing: 0
 
                 Text {
+
+                  textFormat: Text.PlainText
                   text: modelData.digit
                   font.family: Style.font.family
                   font.pixelSize: Style.font.title
                   font.bold: true
-                  color: Color.foreground
+                  color: ShellTheme.Color.foreground
                   Layout.alignment: Qt.AlignHCenter
                 }
 
                 Text {
+
+                  textFormat: Text.PlainText
                   visible: modelData.sub !== ""
                   text: modelData.sub
                   font.family: Style.font.family
                   font.pixelSize: Style.space(9)
-                  color: Qt.darker(Color.foreground, 1.6)
+                  color: Qt.darker(ShellTheme.Color.foreground, 1.6)
                   Layout.alignment: Qt.AlignHCenter
                 }
               }
@@ -824,7 +863,7 @@ Panel {
           // Green Call Button
           Rectangle {
             Layout.fillWidth: true
-            height: Style.space(42)
+            Layout.preferredHeight: Style.space(42)
             visible: !root.isInCall
             radius: Style.cornerRadius
             color: callMouse.pressed ? "#15803d" : (callMouse.containsMouse ? "#16a34a" : "#22c55e")
@@ -834,6 +873,8 @@ Panel {
               spacing: Style.space(8)
 
               Text {
+
+                textFormat: Text.PlainText
                 text: "󰏲"
                 font.family: Style.font.family
                 font.pixelSize: Style.font.title
@@ -841,6 +882,8 @@ Panel {
               }
 
               Text {
+
+                textFormat: Text.PlainText
                 text: "Call"
                 font.family: Style.font.family
                 font.pixelSize: Style.font.body
@@ -861,7 +904,7 @@ Panel {
           // Red End Call Button
           Rectangle {
             Layout.fillWidth: true
-            height: Style.space(42)
+            Layout.preferredHeight: Style.space(42)
             visible: root.isInCall
             radius: Style.cornerRadius
             color: endMouse.pressed ? "#b91c1c" : (endMouse.containsMouse ? "#dc2626" : "#ef4444")
@@ -871,6 +914,8 @@ Panel {
               spacing: Style.space(8)
 
               Text {
+
+                textFormat: Text.PlainText
                 text: "󰏲"
                 font.family: Style.font.family
                 font.pixelSize: Style.font.title
@@ -878,7 +923,9 @@ Panel {
               }
 
               Text {
-                text: "End Call"
+
+                textFormat: Text.PlainText
+                text: root.endPending ? "Ending…" : (root.endFailed ? "Retry hang-up" : "End Call")
                 font.family: Style.font.family
                 font.pixelSize: Style.font.body
                 font.bold: true
@@ -899,15 +946,17 @@ Panel {
         // Recent Calls strip
         ColumnLayout {
           Layout.fillWidth: true
-          visible: root.recentList.length > 0
+          visible: !root.isInCall && root.recentList.length > 0
           spacing: Style.space(4)
 
           Text {
+
+            textFormat: Text.PlainText
             text: "Recent Calls"
             font.family: Style.font.family
             font.pixelSize: Style.font.caption
             font.bold: true
-            color: Qt.darker(Color.foreground, 1.5)
+            color: Qt.darker(ShellTheme.Color.foreground, 1.5)
           }
 
           RowLayout {
@@ -921,16 +970,18 @@ Panel {
                 Layout.fillWidth: true
                 height: Style.space(26)
                 radius: Style.cornerRadius
-                color: recMouse.containsMouse ? Style.hoverFillFor(Color.foreground, Color.accent) : "transparent"
+                color: recMouse.containsMouse ? Style.hoverFillFor(ShellTheme.Color.foreground, ShellTheme.Color.accent) : "transparent"
                 border.width: 1
-                border.color: Color.popups.border
+                border.color: ShellTheme.Color.popups.border
 
                 Text {
+
+                  textFormat: Text.PlainText
                   anchors.centerIn: parent
                   text: modelData.number
                   font.family: Style.font.family
                   font.pixelSize: Style.font.caption
-                  color: Color.foreground
+                  color: ShellTheme.Color.foreground
                   elide: Text.ElideRight
                 }
 

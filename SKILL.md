@@ -19,45 +19,38 @@ Work from the repository root, the directory that contains `install.sh`.
 
 ---
 
-## 1. Collect the SIP details first
+## 1. Check for an existing installation
 
-Do not run anything until the user has given you these values. Never invent credentials.
+If the dialler is already installed, run `./install.sh --upgrade` while idle. The existing account, audio and network preferences are used. For a new installation, have the user enter the SIP password privately at the local installer prompt.
+
+### New SIP account details
+
+Use the SIP settings supplied by the user or their provider.
 
 | Value | Flag | Required | Default |
 | :--- | :--- | :--- | :--- |
 | PBX / SIP server host or IP | `--server` | yes | none |
 | Extension | `--extension` | no | `10` |
 | Auth username | `--username` | no | the extension |
-| Password | `--password` | yes | none |
+| Password | local hidden prompt | yes | none |
 | Transport: udp, tcp, or tls | `--transport` | no | `udp` |
 | Port | `--port` | no | `5060` |
-| STUN server, host:port | `--stun` | no | `<server>:3478` |
+| STUN server, host:port | `--stun` | no | disabled |
 
-Ask for the server, extension, username, password, and transport. Offer the STUN default.
+Ask for the server, extension, username and transport. Ask whether the provider supplies a STUN server.
 If the user's PBX gives the port, ask for it too.
 
 Two constraints to tell the user about:
 - Passwords and other values cannot contain spaces, `;`, `<`, `>`, or double quotes. The
   installer rejects them.
-- `--password` puts the secret in the shell history and the process list. If the user
-  cares, have them run the installer themselves and type the password at the prompt.
-
----
+- Have the user type the password into the local hidden prompt.
 
 ## 2. Run the installer
 
-Non-interactive, with the values the user gave:
+Run `./install.sh` in a terminal in the Omarchy desktop session. Non-secret options
+can be passed as flags and values that are missing will be prompted for.
 
-```bash
-./install.sh --non-interactive \
-  --server pbx.example.com \
-  --extension 10 \
-  --username 10-12345 \
-  --password 'THEIR_PASSWORD' \
-  --transport tcp
-```
-
-Add `--stun host:port` only if the user gave one. Otherwise the installer uses `<server>:3478`.
+Add `--stun host:port` only if the user gave one. Otherwise the installer disables STUN.
 
 What the installer does, so you can explain it:
 1. Installs missing packages with `sudo pacman` (`baresip`, `libpulse`, `jq`, `python`).
@@ -67,7 +60,7 @@ What the installer does, so you can explain it:
 5. Places the widget in the top bar with `omarchy-plugin-enable`, and adds `SUPER + ALT + P` to `~/.config/hypr/bindings.lua`.
 6. Waits up to 20 seconds for PBX registration and reports the result.
 
-It is safe to run again. It updates the settings and keeps the audio devices the user chose.
+Use `./install.sh --upgrade` for subsequent updates.
 
 ### sudo needs a real terminal
 

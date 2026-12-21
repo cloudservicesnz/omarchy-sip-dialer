@@ -41,9 +41,12 @@ module			turn.so
 module			ice.so
 
 # Core Modules
+module			g722.so
+module			g711.so
 module			account.so
 module			contact.so
 module			menu.so
+ring_aufile              none
 module			ctrl_tcp.so
 ctrl_tcp_listen		127.0.0.1:4444
 
@@ -51,7 +54,4 @@ ctrl_tcp_listen		127.0.0.1:4444
 module			pulse.so
 
 # Codecs
-module			opus.so
-module			g711.so
-module			g722.so
 module			in_band_dtmf.so

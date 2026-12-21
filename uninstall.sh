@@ -19,6 +19,7 @@ echo "========================================================"
 echo ""
 
 echo "[-] Stopping and disabling background services..."
+rm -f "$HOME/.local/share/omarchy-dialer/desk-chirp.wav"
 systemctl --user disable --now baresip.service omarchy-dialer-monitor.service 2>/dev/null || true
 
 echo "[-] Removing systemd service files..."
@@ -66,7 +67,7 @@ read -rp "Also remove your SIP account and call settings (~/.baresip, ~/.config/
 if [[ "$REMOVE_CONF" =~ ^[Yy]$ ]]; then
     rm -rf "$HOME/.baresip"
     rm -f "$HOME/.config/omarchy/sip.json"
-    rm -f "$HOME/.config/omarchy/sip_recents.json"
+    rm -f "$HOME/.config/omarchy/sip_ringer.json" "$HOME/.config/omarchy/sip_recents.json"
     rm -f "$HOME/.config/omarchy/sip_call_state.json"
     echo "[+] SIP settings removed."
 else

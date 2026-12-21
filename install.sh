@@ -41,7 +41,8 @@ Options:
                        shell history and in the process list.
   --port PORT          SIP port (default: 5060)
   --transport PROTO    udp, tcp, or tls (default: udp)
-  --stun SERVER        STUN server, host:port (default: <server>:3478)
+  --stun SERVER        Enable STUN with this server (host:port)
+  --upgrade            Update the app and preserve SIP settings
   --non-interactive    Never prompt. Missing required values are an error.
   --help, -h           Show this help message
 EOF
@@ -55,6 +56,7 @@ SIP_PORT=""
 SIP_TRANSPORT=""
 STUN_SERVER=""
 NON_INTERACTIVE=false
+UPGRADE=false
 
 while [[ $# -gt 0 ]]; do
     case $1 in
@@ -71,6 +73,7 @@ while [[ $# -gt 0 ]]; do
             esac
             shift
             ;;
+        --upgrade) UPGRADE=true ;;
         --non-interactive) NON_INTERACTIVE=true ;;
         --help|-h) usage; exit 0 ;;
         *) die "unknown option: $1 (see --help)" ;;
@@ -122,7 +125,8 @@ check_value() {
 render() {
     local src="$1" dst="$2"
     shift 2
-    python3 - "$src" "$dst" "$@" <<'PY'
+    # Keep the interactive password out of process arguments.
+    printf '%s' "${SIP_PASS-}" | python3 - "$src" "$dst" "$@" 3<&0 <<'PY'
 import sys
 
 src, dst, *pairs = sys.argv[1:]
@@ -131,6 +135,9 @@ with open(src, encoding="utf-8") as f:
 for pair in pairs:
     key, value = pair.split("=", 1)
     text = text.replace("{{" + key + "}}", value)
+if "{{PASSWORD}}" in text:
+    with open(3, encoding="utf-8") as secret:
+        text = text.replace("{{PASSWORD}}", secret.read())
 with open(dst, "w", encoding="utf-8") as f:
     f.write(text)
 PY
@@ -140,6 +147,18 @@ echo "========================================================"
 echo "    Omarchy SIP Softphone & Dialer Installation         "
 echo "========================================================"
 echo ""
+
+if $UPGRADE; then
+    [[ -s "$HOME/.baresip/config" && -s "$HOME/.baresip/accounts" && -s "$SIP_JSON" ]] \
+        || die "No existing dialler configuration found. Run ./install.sh first."
+    if systemctl --user is-active --quiet baresip.service; then
+        status="$("$HOME/.local/bin/omarchy-dialer" status)" || die "Cannot check call status."
+        jq -e '.state == "idle" and .calls_count == 0 and .calls_verified != false' <<< "$status" >/dev/null \
+            || die "Wait for the call to end before upgrading."
+    fi
+elif [[ -e "$HOME/.baresip/accounts" || -e "$HOME/.baresip/config" || -e "$SIP_JSON" ]]; then
+    die "Existing SIP settings found. Use ./install.sh --upgrade."
+fi
 
 echo "[-] Checking prerequisites..."
 if command -v pacman >/dev/null 2>&1; then
@@ -171,73 +190,92 @@ systemctl --user show-environment >/dev/null 2>&1 \
 echo "[+] Prerequisites OK."
 echo ""
 
-if [ "$NON_INTERACTIVE" = false ]; then
-    echo "Enter your SIP account details. Press Enter to accept a default in [brackets]."
+if ! $UPGRADE; then
+    if [ "$NON_INTERACTIVE" = false ]; then
+        echo "Enter your SIP account details. Press Enter to accept a default in [brackets]."
+    fi
+    ask SIP_SERVER "SIP server / PBX host (e.g. pbx.example.com)"
+    ask SIP_EXT "SIP extension number" "10"
+    ask SIP_USER "SIP username / auth ID" "$SIP_EXT"
+    ask SIP_PASS "SIP password" "" secret
+    ask SIP_TRANSPORT "Transport (udp, tcp, or tls)" "udp"
+    ask SIP_PORT "SIP port" "5060"
+    if [[ -z "$STUN_SERVER" ]] && ! $NON_INTERACTIVE; then
+        read -rp "STUN server (host:port, leave blank to disable): " STUN_SERVER
+    fi
+
+    # Accept "stun:host:port" as well as "host:port".
+    STUN_SERVER="${STUN_SERVER#stun:}"
+
+    check_value "SIP server" "$SIP_SERVER"
+    check_value "extension" "$SIP_EXT"
+    check_value "username" "$SIP_USER"
+    check_value "password" "$SIP_PASS"
+    check_value "STUN server" "$STUN_SERVER"
+    [[ "$SIP_PORT" =~ ^[0-9]+$ ]] || die "port must be a number"
+    case "$SIP_TRANSPORT" in
+        udp|tcp|tls) ;;
+        *) die "transport must be udp, tcp, or tls" ;;
+    esac
+
+    echo ""
 fi
-ask SIP_SERVER "SIP server / PBX host (e.g. pbx.example.com)"
-ask SIP_EXT "SIP extension number" "10"
-ask SIP_USER "SIP username / auth ID" "$SIP_EXT"
-ask SIP_PASS "SIP password" "" secret
-ask SIP_TRANSPORT "Transport (udp, tcp, or tls)" "udp"
-ask SIP_PORT "SIP port" "5060"
-ask STUN_SERVER "STUN server (host:port, for NAT traversal)" "$SIP_SERVER:3478"
 
-# Accept "stun:host:port" as well as "host:port".
-STUN_SERVER="${STUN_SERVER#stun:}"
-
-check_value "SIP server" "$SIP_SERVER"
-check_value "extension" "$SIP_EXT"
-check_value "username" "$SIP_USER"
-check_value "password" "$SIP_PASS"
-check_value "STUN server" "$STUN_SERVER"
-[[ "$SIP_PORT" =~ ^[0-9]+$ ]] || die "port must be a number"
-case "$SIP_TRANSPORT" in
-    udp|tcp|tls) ;;
-    *) die "transport must be udp, tcp, or tls" ;;
-esac
-
-echo ""
 echo "[-] Installing the omarchy-dialer CLI to ~/.local/bin/..."
 mkdir -p "$HOME/.local/bin"
+install -Dm644 "$SCRIPT_DIR/sounds/desk-chirp.wav" "$HOME/.local/share/omarchy-dialer/desk-chirp.wav"
 install -m 755 "$SCRIPT_DIR/bin/omarchy-dialer" "$HOME/.local/bin/omarchy-dialer"
 
-echo "[-] Configuring the Baresip engine in ~/.baresip/..."
-mkdir -p "$HOME/.baresip"
-install -m 644 "$SCRIPT_DIR/config/baresip.config.template" "$HOME/.baresip/config"
-render "$SCRIPT_DIR/config/baresip.accounts.template" "$HOME/.baresip/accounts" \
-    "USERNAME=$SIP_USER" \
-    "SERVER=$SIP_SERVER" \
-    "PASSWORD=$SIP_PASS" \
-    "PORT=$SIP_PORT" \
-    "TRANSPORT=$SIP_TRANSPORT" \
-    "REGINT=60" \
-    "MEDIANAT=stun" \
-    "NATPINHOLE=yes" \
-    "STUN_SERVER=$STUN_SERVER"
-chmod 600 "$HOME/.baresip/accounts"
+if $UPGRADE; then
+    cfg="$HOME/.baresip/config"
+    if ! grep -Eq '^[[:space:]]*ring_aufile[[:space:]]+none[[:space:]]*$' "$cfg"; then
+        cp -p --backup=numbered "$cfg" "$cfg.before-dialler-upgrade"
+        sed -i -E '/^[[:space:]]*ring_aufile[[:space:]]/d' "$cfg"
+        printf '\nring_aufile none\n' >> "$cfg"
+    fi
+else
+    echo "[-] Configuring the Baresip engine in ~/.baresip/..."
+    mkdir -p "$HOME/.baresip"
+    install -m 644 "$SCRIPT_DIR/config/baresip.config.template" "$HOME/.baresip/config"
+    STUN_PARAMS=""
+    if [[ -n "$STUN_SERVER" ]]; then
+        STUN_PARAMS=";medianat=stun;stunserver=\"stun:$STUN_SERVER\""
+    fi
+    render "$SCRIPT_DIR/config/baresip.accounts.template" "$HOME/.baresip/accounts" \
+        "USERNAME=$SIP_USER" \
+        "SERVER=$SIP_SERVER" \
+        "PORT=$SIP_PORT" \
+        "TRANSPORT=$SIP_TRANSPORT" \
+        "REGINT=60" \
+        "NATPINHOLE=yes" \
+        "STUN_PARAMS=$STUN_PARAMS"
+    unset SIP_PASS
+    chmod 600 "$HOME/.baresip/accounts"
 
-echo "[-] Writing SIP settings to $SIP_JSON..."
-mkdir -p "$HOME/.config/omarchy"
-# Keep audio devices picked in the app if this is a re-install.
-OLD_INPUT=""
-OLD_OUTPUT=""
-if [ -f "$SIP_JSON" ]; then
-    OLD_INPUT="$(jq -r '.audio_input // ""' "$SIP_JSON" 2>/dev/null || true)"
-    OLD_OUTPUT="$(jq -r '.audio_output // ""' "$SIP_JSON" 2>/dev/null || true)"
+    echo "[-] Writing SIP settings to $SIP_JSON..."
+    mkdir -p "$HOME/.config/omarchy"
+    # Keep audio devices picked in the app if this is a re-install.
+    OLD_INPUT=""
+    OLD_OUTPUT=""
+    if [ -f "$SIP_JSON" ]; then
+        OLD_INPUT="$(jq -r '.audio_input // ""' "$SIP_JSON" 2>/dev/null || true)"
+        OLD_OUTPUT="$(jq -r '.audio_output // ""' "$SIP_JSON" 2>/dev/null || true)"
+    fi
+    jq -n \
+        --arg extension "$SIP_EXT" \
+        --arg username "$SIP_USER" \
+        --arg server "$SIP_SERVER" \
+        --argjson port "$SIP_PORT" \
+        --arg transport "$SIP_TRANSPORT" \
+        --arg stun "$STUN_SERVER" \
+        --arg input "$OLD_INPUT" \
+        --arg output "$OLD_OUTPUT" \
+        '{extension: $extension, username: $username, server: $server, port: $port,
+          transport: $transport, stun_server: $stun, audio_input: $input, audio_output: $output}' \
+        > "$SIP_JSON"
+    chmod 600 "$SIP_JSON"
+
 fi
-jq -n \
-    --arg extension "$SIP_EXT" \
-    --arg username "$SIP_USER" \
-    --arg server "$SIP_SERVER" \
-    --argjson port "$SIP_PORT" \
-    --arg transport "$SIP_TRANSPORT" \
-    --arg stun "$STUN_SERVER" \
-    --arg input "$OLD_INPUT" \
-    --arg output "$OLD_OUTPUT" \
-    '{extension: $extension, username: $username, server: $server, port: $port,
-      transport: $transport, stun_server: $stun, audio_input: $input, audio_output: $output}' \
-    > "$SIP_JSON"
-chmod 600 "$SIP_JSON"
 
 echo "[-] Installing the Quickshell widget to $PLUGIN_DIR..."
 mkdir -p "$PLUGIN_DIR"
@@ -307,7 +345,7 @@ done
 echo ""
 echo "========================================================"
 if [ "$REGISTERED" = true ]; then
-    echo "    Installation complete. Registered with $SIP_SERVER."
+    echo "    Installation complete. SIP account registered."
 else
     echo "    Installed, but the PBX has not accepted registration yet."
 fi

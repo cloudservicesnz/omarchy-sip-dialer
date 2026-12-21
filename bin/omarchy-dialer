@@ -14,6 +14,8 @@ import time
 import subprocess
 import argparse
 import getpass
+import select
+import tempfile
 
 CONFIG_PATH = os.path.expanduser("~/.config/omarchy/sip.json")
 CALL_STATE_FILE = os.path.expanduser("~/.config/omarchy/sip_call_state.json")
@@ -226,12 +228,118 @@ def get_status():
         "extension": config.get("extension", ""),
         "server": config.get("server", ""),
         "username": config.get("username", ""),
+        "calls_verified": bool(calls_resp.get("ok") and re.search(r"Active calls \(\d+\)", calls_data)),
         "calls_count": calls_count,
         "active_call": active_peer,
+        "connected": bool(re.search(r"\]\s+\d+:\d+:\d+\s+ESTABLISHED\b", calls_data)),
+        "ringing": " RINGING " in calls_data,
         "call_phase": last_phase if calls_count > 0 else ("ended" if recent_event else "idle"),
         "last_message": recent_event,
         "is_error": bool(call_state.get("error")) if recent_event else False,
     }
+
+
+RINGER_PATH = os.path.join(os.path.dirname(CONFIG_PATH), "sip_ringer.json")
+RING_MODES = ("both", "speaker", "headset", "default")
+
+
+def ring_settings():
+    try:
+        with open(RINGER_PATH) as f:
+            data = json.load(f)
+        if data["mode"] in RING_MODES and 0 <= data["volume"] <= 100:
+            return data
+    except (OSError, ValueError, TypeError, KeyError):
+        pass
+    return {"mode": "both", "volume": 65}
+
+
+def ring_targets(mode):
+    if mode == "default":
+        return ["@DEFAULT_SINK@"]
+    sinks = json.loads(subprocess.check_output(["pactl", "-f", "json", "list", "sinks"], timeout=2))
+    selected = load_sip_config().get("audio_output", "")
+    speakers, headsets = [], []
+    for sink in sinks:
+        name = sink["name"]
+        port = (sink.get("active_port") or "").lower()
+        form = sink.get("properties", {}).get("device.form_factor")
+        if name.startswith("alsa_output.pci-") and ("speaker" in port or "__Speaker__" in name):
+            speakers.append(name)
+        elif form in ("headset", "headphone", "headphones") or "headphone" in port or "headset" in port or name.startswith("bluez_output."):
+            headsets.append(name)
+    # Keep the chosen Bluetooth headset across profile/number changes.
+    headsets.sort(key=lambda n: (n != selected, n.rsplit(".", 1)[0] != selected.rsplit(".", 1)[0]))
+    return (speakers[:1] if mode != "headset" else []) + (headsets[:1] if mode != "speaker" else [])
+
+
+def play_ring(settings):
+    tone = os.path.expanduser("~/.local/share/omarchy-dialer/desk-chirp.wav")
+    if not os.path.isfile(tone):
+        tone = "/usr/share/baresip/ring.wav"
+    players = []
+    for sink in ring_targets(settings["mode"]):
+        players.append(subprocess.Popen([
+            "paplay", "--client-name=Omarchy Ringer", "--stream-name=Incoming call",
+            "--device=" + sink, "--volume=" + str(round(settings["volume"] * 65536 / 100)),
+            tone]))
+    return players
+
+
+def cmd_ringer(args):
+    settings = {"mode": args.mode, "volume": args.volume}
+    if not 0 <= args.volume <= 100:
+        return 1
+    if args.command == "test-ringer":
+        players = play_ring(settings)
+        results = [p.wait() for p in players]
+        return 0 if results and not any(results) else 1
+    with tempfile.NamedTemporaryFile(mode="w", dir=os.path.dirname(RINGER_PATH), delete=False) as f:
+        json.dump(settings, f)
+    os.replace(f.name, RINGER_PATH)
+    return 0
+
+
+class IncomingRinger:
+    def __init__(self):
+        self.pending = set()
+        self.players = []
+        self.next_ring = 0
+
+    def stop(self):
+        self.pending.clear()
+        self.next_ring = 0
+        for p in self.players:
+            if p.poll() is None:
+                p.terminate()
+                try:
+                    p.wait(timeout=0.3)
+                except subprocess.TimeoutExpired:
+                    p.kill()
+                    p.wait()
+        self.players.clear()
+
+    def event(self, ev):
+        key = ev.get("id") or ev.get("peeruri")
+        if ev["type"] == "CALL_INCOMING":
+            self.pending.add(key)
+        elif ev["type"] in ("CALL_ESTABLISHED", "CALL_ANSWERED"):
+            self.stop()
+        elif ev["type"] == "CALL_CLOSED":
+            self.pending.discard(key)
+            if not self.pending or not key:
+                self.stop()
+
+    def tick(self):
+        if not self.pending or time.monotonic() < self.next_ring:
+            return
+        self.next_ring = time.monotonic() + 4
+        self.players = [p for p in self.players if p.poll() is None]
+        if not self.players:
+            try:
+                self.players = play_ring(ring_settings())
+            except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                print("Ringer playback failed:", exc, file=sys.stderr)
 
 
 def list_audio_devices():
@@ -271,6 +379,7 @@ def list_audio_devices():
         })
 
     return {
+        "ringer": ring_settings(),
         "inputs": inputs,
         "outputs": outputs,
         "selected_input": sel_input or (inputs[0]["name"] if inputs else ""),
@@ -282,6 +391,18 @@ def cmd_devices(args):
     devs = list_audio_devices()
     print(json.dumps(devs, indent=2))
     return 0
+
+
+def restore_audio_devices(client):
+    config = load_sip_config()
+    if not (config.get("audio_output") or config.get("audio_input")):
+        return
+    devices = list_audio_devices()
+    for key, group, command in (("audio_output", "outputs", "auplay"),
+                                ("audio_input", "inputs", "ausrc")):
+        name = config.get(key)
+        if name and any(d["name"] == name for d in devices[group]):
+            client.send_command(command, "pulse," + name)
 
 
 def cmd_set_device(args):
@@ -306,7 +427,9 @@ def cmd_test_audio(args):
         sound_file = "/usr/share/sounds/freedesktop/stereo/bell.oga"
     
     if os.path.exists(sound_file):
-        subprocess.Popen(["pw-play", sound_file])
+        output = load_sip_config().get("audio_output")
+        target = ["--target", output] if output else []
+        subprocess.Popen(["pw-play", *target, sound_file])
         print("Playing audio test chime...")
         return 0
     else:
@@ -356,6 +479,7 @@ def cmd_dial(args):
     })
 
     client = BaresipClient()
+    restore_audio_devices(client)
     res = client.send_command("dial", uri)
     if res.get("ok"):
         print(f"Dialing {uri}...")
@@ -376,24 +500,53 @@ def cmd_dial(args):
 
 def cmd_hangup(args):
     client = BaresipClient()
-    res = client.send_command("hangup")
-    save_call_state({
-        "phase": "ended",
-        "dest": "",
-        "message": "Call terminated",
-        "timestamp": int(time.time()),
-        "error": None
-    })
-    if res.get("ok"):
-        print("Call terminated")
-        return 0
-    else:
-        print(f"Failed to hangup: {res.get('data') or res.get('error')}", file=sys.stderr)
+
+    def calls():
+        reply = client.send_command("listcalls")
+        data = reply.get("data") or ""
+        counts = re.findall(r"Active calls \((\d+)\)", data)
+        ids = re.findall(r"\[line \d+, id ([^\]]+)\]", data)
+        if not reply.get("ok") or not counts or sum(map(int, counts)) != len(ids):
+            return None, None
+        selected = re.search(r"^> +\[line \d+, id ([^\]]+)\]", data, re.M)
+        return ids, selected.group(1) if selected else None
+
+    def fail(message):
+        save_call_state(dict(phase="error", dest="", message=message,
+                             timestamp=int(time.time()), error=message))
+        print(message, file=sys.stderr)
         return 1
+
+    ids, selected = calls()
+    if ids is None:
+        return fail("Cannot check active calls. Please retry.")
+    if not ids:
+        print("No active call")
+        return 0
+    if len(ids) > 1 and not selected:
+        return fail("No call selected. Check active calls.")
+    target = selected or ids[0]
+    client.send_command("hangup", target)
+    # Only retry the original call. A new call may arrive during teardown.
+    for attempt in range(10):
+        remaining, _ = calls()
+        if remaining is None:
+            return fail("Cannot confirm hang-up. Check call status.")
+        if target not in remaining:
+            if not remaining:
+                save_call_state(dict(phase="ended", dest="", message="Call terminated",
+                                     timestamp=int(time.time()), error=None))
+            print("Call terminated")
+            return 0
+        if attempt == 4:
+            client.send_command("hangup", target)
+        time.sleep(0.1)
+    return fail("Call still active. Retry hang-up.")
 
 
 def cmd_answer(args):
     client = BaresipClient()
+    restore_audio_devices(client)
     res = client.send_command("accept")
     if res.get("ok"):
         print("Call answered")
@@ -484,6 +637,7 @@ def cmd_recents(args):
 
 def cmd_monitor(args):
     print("Starting Omarchy Dialer event monitor...")
+    ringer = IncomingRinger()
     while True:
         try:
             with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
@@ -491,6 +645,9 @@ def cmd_monitor(args):
                 print("Connected to baresip event stream.")
                 buffer = b""
                 while True:
+                    ringer.tick()
+                    if ringer.pending and not select.select([s], [], [], 0.25)[0]:
+                        continue
                     chunk = s.recv(4096)
                     if not chunk:
                         break
@@ -500,6 +657,7 @@ def cmd_monitor(args):
                         try:
                             ev = json.loads(m)
                             if ev.get("event") is True:
+                                ringer.event(ev)
                                 event_type = ev.get("type")
                                 peer = ev.get("peeruri", "Unknown")
                                 param = ev.get("param", "")
@@ -513,7 +671,7 @@ def cmd_monitor(args):
                                         "timestamp": int(time.time()),
                                         "error": None
                                     })
-                                    subprocess.run([
+                                    subprocess.Popen([
                                         "omarchy-notification-send",
                                         "--app-name", "Omarchy Phone",
                                         "-g", "󰏲",
@@ -521,7 +679,7 @@ def cmd_monitor(args):
                                         "Incoming Call",
                                         f"Incoming call from {caller}",
                                         "--exec", "omarchy-dialer", "answer"
-                                    ], check=False)
+                                    ])
 
                                 elif event_type in ["CALL_PROGRESS"]:
                                     save_call_state({
@@ -563,7 +721,10 @@ def cmd_monitor(args):
                         except Exception:
                             pass
         except Exception:
+            ringer.stop()
             time.sleep(3)
+        finally:
+            ringer.stop()
 
 
 def main():
@@ -581,6 +742,11 @@ def main():
     p_setdev = subparsers.add_parser("set-device", help="Set active audio input/output device")
     p_setdev.add_argument("--input", help="Input device (microphone) name")
     p_setdev.add_argument("--output", help="Output device (speakers/headphones) name")
+
+    for action in ("set-ringer", "test-ringer"):
+        ring = subparsers.add_parser(action)
+        ring.add_argument("mode", choices=RING_MODES)
+        ring.add_argument("volume", type=int)
 
     # Test audio
     subparsers.add_parser("test-audio", help="Play test chime through selected output device")
@@ -622,6 +788,8 @@ def main():
     if not args.command:
         return cmd_toggle(args)
 
+    if args.command in ("test-ringer", "set-ringer"):
+        return cmd_ringer(args)
     if args.command in ["status"]:
         print(json.dumps(get_status(), indent=2))
         return 0
