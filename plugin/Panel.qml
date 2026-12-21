@@ -428,11 +428,12 @@ Panel {
 
   KeyboardPanel {
     id: panel
+    focusTarget: settingsButton
     anchorItem: root.anchorItem
     owner: root
     bar: root.bar
     open: root.opened
-    contentWidth: Style.space(340)
+    contentWidth: Style.space(390)
     contentHeight: Style.space(520)
 
     ColumnLayout {
@@ -510,8 +511,10 @@ Panel {
 
         // Audio Settings Toggle Button
         Button {
+          id: settingsButton
+          focusable: true
           iconText: ""
-          text: ""
+          text: root.showAudioSettings ? "Dialpad" : "Settings"
           tooltipText: root.showAudioSettings ? "Show Dialpad" : "Audio Settings"
           selected: root.showAudioSettings
           fontSize: Style.font.caption
