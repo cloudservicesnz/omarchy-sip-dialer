@@ -122,7 +122,8 @@ check_value() {
 render() {
     local src="$1" dst="$2"
     shift 2
-    python3 - "$src" "$dst" "$@" <<'PY'
+    # Keep the interactive password out of process arguments.
+    printf '%s' "${SIP_PASS-}" | python3 - "$src" "$dst" "$@" 3<&0 <<'PY'
 import sys
 
 src, dst, *pairs = sys.argv[1:]
@@ -131,6 +132,9 @@ with open(src, encoding="utf-8") as f:
 for pair in pairs:
     key, value = pair.split("=", 1)
     text = text.replace("{{" + key + "}}", value)
+if "{{PASSWORD}}" in text:
+    with open(3, encoding="utf-8") as secret:
+        text = text.replace("{{PASSWORD}}", secret.read())
 with open(dst, "w", encoding="utf-8") as f:
     f.write(text)
 PY
@@ -207,13 +211,13 @@ install -m 644 "$SCRIPT_DIR/config/baresip.config.template" "$HOME/.baresip/conf
 render "$SCRIPT_DIR/config/baresip.accounts.template" "$HOME/.baresip/accounts" \
     "USERNAME=$SIP_USER" \
     "SERVER=$SIP_SERVER" \
-    "PASSWORD=$SIP_PASS" \
     "PORT=$SIP_PORT" \
     "TRANSPORT=$SIP_TRANSPORT" \
     "REGINT=60" \
     "MEDIANAT=stun" \
     "NATPINHOLE=yes" \
     "STUN_SERVER=$STUN_SERVER"
+unset SIP_PASS
 chmod 600 "$HOME/.baresip/accounts"
 
 echo "[-] Writing SIP settings to $SIP_JSON..."
