@@ -284,6 +284,21 @@ def cmd_devices(args):
     return 0
 
 
+def restore_audio_devices(client):
+    config = load_sip_config()
+    if not (config.get("audio_output") or config.get("audio_input")):
+        return
+    try:
+        devices = list_audio_devices()
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return
+    for key, group, command in (("audio_output", "outputs", "auplay"),
+                                ("audio_input", "inputs", "ausrc")):
+        name = config.get(key)
+        if name and any(d["name"] == name for d in devices[group]):
+            client.send_command(command, "pulse," + name)
+
+
 def cmd_set_device(args):
     config = load_sip_config()
     client = BaresipClient()
@@ -306,7 +321,9 @@ def cmd_test_audio(args):
         sound_file = "/usr/share/sounds/freedesktop/stereo/bell.oga"
     
     if os.path.exists(sound_file):
-        subprocess.Popen(["pw-play", sound_file])
+        output = load_sip_config().get("audio_output")
+        target = ["--target", output] if output else []
+        subprocess.Popen(["pw-play", *target, sound_file])
         print("Playing audio test chime...")
         return 0
     else:
@@ -356,6 +373,7 @@ def cmd_dial(args):
     })
 
     client = BaresipClient()
+    restore_audio_devices(client)
     res = client.send_command("dial", uri)
     if res.get("ok"):
         print(f"Dialing {uri}...")
@@ -394,6 +412,7 @@ def cmd_hangup(args):
 
 def cmd_answer(args):
     client = BaresipClient()
+    restore_audio_devices(client)
     res = client.send_command("accept")
     if res.get("ok"):
         print("Call answered")
