@@ -2,6 +2,7 @@
 
 #include <ctype.h>
 #include <limits.h>
+#include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -392,10 +393,10 @@ enum dialog_info_result dialog_info_apply(struct dialog_info_tracker *tracker,
         }
 
         for (size_t i = 0; i < parsed_count; ++i) {
-            ssize_t found = -1;
+            ptrdiff_t found = -1;
             for (size_t j = 0; j < staged_count; ++j) {
                 if (strcmp(staged[j].id, parsed[i].id) == 0) {
-                    found = (ssize_t)j;
+                    found = (ptrdiff_t)j;
                     break;
                 }
             }

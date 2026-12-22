@@ -395,6 +395,19 @@ def wait_for(predicate, timeout=8.0, step=0.15):
     return None
 
 
+def stage_baresip_modules(root: Path, module_path: Path) -> Path:
+    system_dir = Path(os.environ.get("BARESIP_MODULE_DIR", "/usr/lib/baresip/modules"))
+    if not system_dir.is_dir():
+        raise FileNotFoundError(f"Baresip module directory not found: {system_dir}")
+    staged_modules = root / "modules"
+    staged_modules.mkdir()
+    for entry in system_dir.iterdir():
+        if entry.suffix == ".so" and entry.name != module_path.name:
+            (staged_modules / entry.name).symlink_to(entry)
+    (staged_modules / module_path.name).symlink_to(module_path.resolve())
+    return staged_modules
+
+
 def run_transport_case(transport: str, module_path: Path, *, aor_user: str = USER, auth_user: str = USER):
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
@@ -443,14 +456,15 @@ def run_transport_case(transport: str, module_path: Path, *, aor_user: str = USE
             f"auth_user={auth_user};auth_pass={PASSWORD};regint=60\n",
             encoding="utf-8",
         )
+        staged_modules = stage_baresip_modules(root, module_path)
         tls_cfg = f"sip_cafile {certfile}\nsip_verify_server no\n" if transport == "tls" else ""
         (baresip_dir / "config").write_text(
             f"net_interface 127.0.0.1\n"
             f"sip_listen 127.0.0.1:0\n"
             f"{tls_cfg}"
-            f"module_path /usr/lib/baresip/modules\n"
+            f"module_path {staged_modules}\n"
             f"module account.so\n"
-            f"module_app {module_path}\n"
+            f"module_app {module_path.name}\n"
             f"module aubridge.so\n"
             f"audio_source aubridge,test\n"
             f"audio_player aubridge,test\n"

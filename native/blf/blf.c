@@ -703,13 +703,13 @@ static int subscribe_ext(struct blf_sub *sub, struct ua *ua)
         bool bare_ipv6 = (strchr(srv, ':') != NULL && srv[0] != '[');
         if (bare_ipv6) {
             n = snprintf(fallback_route, sizeof(fallback_route),
-                         "<sip:[%s]:%d;transport=%s;lr>",
+                         "sip:[%s]:%d;transport=%s",
                          srv,
                          blf_ctx.active_scope.port,
                          blf_ctx.active_scope.transport);
         } else {
             n = snprintf(fallback_route, sizeof(fallback_route),
-                         "<sip:%s:%d;transport=%s;lr>",
+                         "sip:%s:%d;transport=%s",
                          srv,
                          blf_ctx.active_scope.port,
                          blf_ctx.active_scope.transport);
@@ -746,6 +746,7 @@ static int subscribe_ext(struct blf_sub *sub, struct ua *ua)
     );
 
     if (err) {
+        warning("omarchy_blf: subscribe %s failed: %m\n", sub->extension, err);
         sub->sipsub = NULL;
         sub->retry_at_ms = mono_ms() + (int64_t)next_jittered_backoff_ms(sub, BLF_MIN_BACKOFF_MS);
     }
