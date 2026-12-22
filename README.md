@@ -15,6 +15,7 @@ Powered by the [`baresip`](https://github.com/baresip/baresip) SIP engine, with 
 - 🌐 **NAT traversal**: STUN and NAT pinhole keepalive, which prevents the one-way or no-audio problem behind home routers and CGNAT.
 - 🔔 **Call monitor**: a background service announces incoming calls with desktop notifications and answer buttons.
 - 💻 **CLI**: `omarchy-dialer` with `dial`, `hangup`, `answer`, `dtmf`, `status`, `speed-dial`, `codecs`, `set-codecs`, `devices`, `set-device`, `test-audio`, `logs`, and `monitor`.
+- 🔗 **`tel:` link handler**: click `tel:` links in browsers and other apps (or run `omarchy-dialer dial tel:...`) to dial directly. `install.sh` registers `omarchy-dialer-tel.desktop` as the default `x-scheme-handler/tel` handler.
 - 📜 **Live logs and call errors**: a log drawer in the panel, and a banner that explains failed calls (404, busy, and similar).
 
 ---
@@ -99,7 +100,7 @@ The skill tells an AI coding agent to collect the SIP details, run `install.sh`,
 
 - **Open the dialpad:** `SUPER + ALT + P`, or click the phone icon in the top bar.
 - **Pick your microphone and speaker:** open the Audio drawer in the panel.
-- **Dial from a terminal:** `omarchy-dialer dial <number>`.
+- **Dial from a terminal or `tel:` link:** `omarchy-dialer dial <number>` or `omarchy-dialer dial tel:...`. Clicking `tel:` links in browsers/apps also dials directly (`install.sh` registers `omarchy-dialer-tel.desktop` as the default `x-scheme-handler/tel` handler).
 - **Check registration:** `omarchy-dialer status`.
 
 If the top-bar icon doesn't show, run `omarchy-restart-shell`, or log out and back in.
@@ -172,7 +173,7 @@ Because `omarchy_blf.so` links directly against `libbaresip.so`, `libre.so`, and
 ./uninstall.sh
 ```
 
-This stops the services and removes the CLI, widget, launcher entry, top-bar placement, and keybinding. It asks before deleting your SIP settings (`~/.baresip` and `~/.config/omarchy/sip*.json`, including `sip_speed_dial.json` and `$XDG_RUNTIME_DIR/omarchy-dialer/blf.json`). Keeping settings preserves `sip_speed_dial.json`. It leaves the pacman packages installed.
+This stops the services and removes the CLI, widget, launcher entry, `tel:` scheme handler entry, top-bar placement, and keybinding. It asks before deleting your SIP settings (`~/.baresip` and `~/.config/omarchy/sip*.json`, including `sip_speed_dial.json` and `$XDG_RUNTIME_DIR/omarchy-dialer/blf.json`). Keeping settings preserves `sip_speed_dial.json`. It leaves the pacman packages installed.
 
 ---
 
