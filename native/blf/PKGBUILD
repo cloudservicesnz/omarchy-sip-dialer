@@ -1,0 +1,36 @@
+pkgname=omarchy-dialer-blf
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Optional Baresip dialog-event BLF module for Omarchy SIP Dialer"
+arch=('x86_64' 'aarch64')
+url="https://github.com/cloudservicesnz/omarchy-sip-dialer"
+license=('MIT')
+depends=(
+  'baresip'
+  'libbaresip.so'
+  're'
+  'libre.so'
+  'libxml2'
+  'libxml2.so'
+)
+makedepends=(
+  'cmake'
+  'pkgconf'
+)
+
+build() {
+  cmake -S "$startdir" -B "$srcdir/build" \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_INSTALL_PREFIX=/usr \
+    -DBARESIP_MODULE_DIR=/usr/lib/baresip/modules \
+    -DBUILD_TESTING=ON
+  cmake --build "$srcdir/build"
+}
+
+check() {
+  ctest --test-dir "$srcdir/build" --output-on-failure
+}
+
+package() {
+  DESTDIR="$pkgdir" cmake --install "$srcdir/build"
+}

@@ -33,9 +33,184 @@ Panel {
   property bool showAudioSettings: false
   property bool showCodecSettings: false
   property bool showLogs: false
+  property bool showSpeedDial: false
   property string logOutput: "Loading logs..."
   property string lastMessage: ""
   property bool isError: false
+
+  // Speed dial & BLF state
+  property int speedDialRevision: 0
+  property int speedDialMutationSeq: 0
+  property string speedDialDomain: ""
+  property bool speedDialBlfAvailable: false
+  property string speedDialError: ""
+  property bool speedDialEditing: false
+  property string speedDialEditId: ""
+  property string speedDialEditName: ""
+  property string speedDialEditNumber: ""
+  property bool speedDialEditWatch: false
+  property bool speedDialEditingDomain: false
+  property string speedDialDomainDraft: ""
+  readonly property bool speedDialVisible: root.opened && root.showSpeedDial && !root.showAudioSettings && !root.showLogs
+  readonly property real panelAvailableWidth: (panel.fittedContentWidth !== undefined && panel.fittedContentWidth > 0) ? panel.fittedContentWidth : panel.width
+  readonly property bool speedDialSideBySide: root.showSpeedDial && !root.showAudioSettings && !root.showLogs && root.panelAvailableWidth >= Style.space(620)
+  readonly property bool speedDialBusy: speedDialSaveProcess.running || speedDialDeleteProcess.running || speedDialDomainProcess.running
+
+  ListModel {
+    id: speedDialModel
+  }
+
+  function speedDialStateLabel(state) {
+    if (state === "free") return "Free"
+    if (state === "ringing") return "Ringing"
+    if (state === "busy") return "Busy"
+    return "Unknown"
+  }
+
+  function speedDialStateColor(state) {
+    if (state === "free") return "#22c55e"
+    if (state === "ringing") return "#f59e0b"
+    if (state === "busy") return "#ef4444"
+    return Qt.darker(ShellTheme.Color.foreground, 1.5)
+  }
+
+  function isNumericExtension(value) {
+    return /^[0-9]{1,16}$/.test((value || "").trim())
+  }
+
+  function syncSpeedDialModel(entries) {
+    var keepIds = {}
+    for (var k = 0; k < entries.length; ++k) {
+      keepIds[entries[k].id] = true
+    }
+    for (var r = speedDialModel.count - 1; r >= 0; --r) {
+      if (!keepIds[speedDialModel.get(r).entryId]) {
+        speedDialModel.remove(r)
+      }
+    }
+    for (var i = 0; i < entries.length; ++i) {
+      var item = entries[i]
+      var itemWatch = item.watch === true
+      var itemState = item.state || ""
+      var foundIdx = -1
+      for (var j = i; j < speedDialModel.count; ++j) {
+        if (speedDialModel.get(j).entryId === item.id) {
+          foundIdx = j
+          break
+        }
+      }
+      if (foundIdx === -1) {
+        speedDialModel.insert(i, {
+          entryId: item.id,
+          name: item.name,
+          number: item.number,
+          watch: itemWatch,
+          state: itemState
+        })
+      } else {
+        if (foundIdx !== i) {
+          speedDialModel.move(foundIdx, i, 1)
+        }
+        var existing = speedDialModel.get(i)
+        if (existing.name !== item.name) speedDialModel.setProperty(i, "name", item.name)
+        if (existing.number !== item.number) speedDialModel.setProperty(i, "number", item.number)
+        if (existing.watch !== itemWatch) speedDialModel.setProperty(i, "watch", itemWatch)
+        if (existing.state !== itemState) speedDialModel.setProperty(i, "state", itemState)
+      }
+    }
+  }
+
+  function clearStaleSpeedDialLamps() {
+    root.speedDialBlfAvailable = false
+    for (var i = 0; i < speedDialModel.count; ++i) {
+      var row = speedDialModel.get(i)
+      if (row.watch && row.state !== "unknown") {
+        speedDialModel.setProperty(i, "state", "unknown")
+      }
+    }
+  }
+
+  function applySpeedDialPayload(data, clearError) {
+    if (!data || !Array.isArray(data.entries)) return false
+    root.speedDialRevision = typeof data.revision === "number" ? data.revision : 0
+    root.speedDialDomain = data.domain || ""
+    root.syncSpeedDialModel(data.entries)
+    root.speedDialBlfAvailable = data.blfAvailable === true
+    if (clearError) {
+      root.speedDialError = ""
+    }
+    return true
+  }
+
+  function loadSpeedDial(explicitRetry) {
+    if (!speedDialListProcess.running) {
+      speedDialListProcess.pollSeq = root.speedDialMutationSeq
+      speedDialListProcess.clearErrorOnLoad = explicitRetry === true
+      speedDialListProcess.running = true
+    }
+  }
+
+  function startAddSpeedDial() {
+    root.speedDialEditing = true
+    root.speedDialEditingDomain = false
+    root.speedDialEditId = ""
+    root.speedDialEditName = ""
+    root.speedDialEditNumber = ""
+    root.speedDialEditWatch = false
+    root.speedDialError = ""
+  }
+
+  function startEditSpeedDial(entryId, name, number, watch) {
+    root.speedDialEditing = true
+    root.speedDialEditingDomain = false
+    root.speedDialEditId = entryId || ""
+    root.speedDialEditName = name || ""
+    root.speedDialEditNumber = number || ""
+    root.speedDialEditWatch = watch === true
+    root.speedDialError = ""
+  }
+
+  function saveSpeedDialEntry() {
+    if (root.speedDialBusy) return
+    root.speedDialError = ""
+    root.speedDialMutationSeq += 1
+    var cmd = [
+      root.dialerBin, "speed-dial", "save",
+      "--name=" + root.speedDialEditName,
+      "--number=" + root.speedDialEditNumber,
+      root.speedDialEditWatch ? "--watch" : "--no-watch",
+      "--expected-revision=" + String(root.speedDialRevision)
+    ]
+    if (root.speedDialEditId !== "") {
+      cmd.push("--id=" + root.speedDialEditId)
+    }
+    speedDialSaveProcess.command = cmd
+    speedDialSaveProcess.running = true
+  }
+
+  function deleteSpeedDialEntry(entryId) {
+    if (root.speedDialBusy || !entryId) return
+    root.speedDialError = ""
+    root.speedDialMutationSeq += 1
+    speedDialDeleteProcess.command = [
+      root.dialerBin, "speed-dial", "delete",
+      "--id=" + entryId,
+      "--expected-revision=" + String(root.speedDialRevision)
+    ]
+    speedDialDeleteProcess.running = true
+  }
+
+  function saveSpeedDialDomain() {
+    if (root.speedDialBusy) return
+    root.speedDialError = ""
+    root.speedDialMutationSeq += 1
+    speedDialDomainProcess.command = [
+      root.dialerBin, "speed-dial", "set-domain",
+      "--domain=" + root.speedDialDomainDraft,
+      "--expected-revision=" + String(root.speedDialRevision)
+    ]
+    speedDialDomainProcess.running = true
+  }
 
   // Audio settings state
   property var audioInputs: []
@@ -132,6 +307,7 @@ Panel {
     loadRecents()
     if (showAudioSettings) loadAudioDevices()
     if (showLogs) loadLogs()
+    if (showSpeedDial && !showAudioSettings && !showLogs) loadSpeedDial()
   }
 
   function close() {
@@ -287,6 +463,122 @@ Panel {
     onTriggered: root.callSeconds += 1
   }
 
+  // Speed dial BLF poll timer (1s while visible, one request in flight)
+  Timer {
+    interval: 1000
+    running: root.speedDialVisible
+    repeat: true
+    onTriggered: root.loadSpeedDial(false)
+  }
+
+  Process {
+    id: speedDialListProcess
+    property int pollSeq: 0
+    property bool clearErrorOnLoad: false
+    running: false
+    command: [root.dialerBin, "speed-dial", "list"]
+    stdout: StdioCollector {
+      id: speedDialListOut
+      waitForEnd: true
+    }
+    onExited: function(code) {
+      if (speedDialListProcess.pollSeq !== root.speedDialMutationSeq) {
+        return
+      }
+      if (code !== 0) {
+        root.clearStaleSpeedDialLamps()
+        try {
+          var errData = JSON.parse(speedDialListOut.text)
+          root.speedDialError = errData.error || "Could not load speed dial."
+        } catch (e) {
+          root.speedDialError = "Could not load speed dial."
+        }
+        return
+      }
+      try {
+        var data = JSON.parse(speedDialListOut.text)
+        if (!root.applySpeedDialPayload(data, speedDialListProcess.clearErrorOnLoad)) {
+          root.clearStaleSpeedDialLamps()
+          root.speedDialError = "Could not read speed dial entries."
+        }
+      } catch (e) {
+        root.clearStaleSpeedDialLamps()
+        root.speedDialError = "Could not read speed dial entries."
+      }
+    }
+  }
+
+  Process {
+    id: speedDialSaveProcess
+    running: false
+    stdout: StdioCollector {
+      id: speedDialSaveOut
+      waitForEnd: true
+    }
+    onExited: function(code) {
+      try {
+        var data = JSON.parse(speedDialSaveOut.text)
+        if (code === 0 && data.ok === true) {
+          root.speedDialMutationSeq += 1
+          root.applySpeedDialPayload(data, true)
+          root.speedDialEditing = false
+          root.loadSpeedDial(false)
+        } else {
+          root.speedDialError = data.error || "Could not save speed dial entry."
+        }
+      } catch (e) {
+        root.speedDialError = "Could not save speed dial entry."
+      }
+    }
+  }
+
+  Process {
+    id: speedDialDeleteProcess
+    running: false
+    stdout: StdioCollector {
+      id: speedDialDeleteOut
+      waitForEnd: true
+    }
+    onExited: function(code) {
+      try {
+        var data = JSON.parse(speedDialDeleteOut.text)
+        if (code === 0 && data.ok === true) {
+          root.speedDialMutationSeq += 1
+          root.applySpeedDialPayload(data, true)
+          root.loadSpeedDial(false)
+        } else {
+          root.speedDialError = data.error || "Could not delete speed dial entry."
+        }
+      } catch (e) {
+        root.speedDialError = "Could not delete speed dial entry."
+      }
+    }
+  }
+
+  Process {
+    id: speedDialDomainProcess
+    running: false
+    stdout: StdioCollector {
+      id: speedDialDomainOut
+      waitForEnd: true
+    }
+    onExited: function(code) {
+      try {
+        var data = JSON.parse(speedDialDomainOut.text)
+        if (code === 0 && data.ok === true) {
+          root.speedDialMutationSeq += 1
+          root.applySpeedDialPayload(data, true)
+          root.speedDialEditingDomain = false
+          root.loadSpeedDial(false)
+        } else {
+          root.speedDialError = data.error || "Could not update BLF domain."
+        }
+      } catch (e) {
+        root.speedDialError = "Could not update BLF domain."
+      }
+    }
+  }
+
   // Status worker process
   Process {
     id: statusProcess
@@ -433,7 +725,7 @@ Panel {
     owner: root
     bar: root.bar
     open: root.opened
-    contentWidth: Style.space(390)
+    contentWidth: (root.showSpeedDial && !root.showAudioSettings && !root.showLogs) ? Style.space(660) : Style.space(390)
     contentHeight: Style.space(520)
 
     ColumnLayout {
@@ -492,6 +784,30 @@ Panel {
           }
         }
 
+        // Speed Dial Toggle Button
+        Button {
+          id: speedDialButton
+          focusable: true
+          iconText: "󰓎"
+          text: "Speed Dial"
+          tooltipText: root.showSpeedDial ? "Hide Speed Dial" : "Show Speed Dial"
+          selected: root.showSpeedDial && !root.showAudioSettings && !root.showLogs
+          fontSize: Style.font.caption
+          onClicked: {
+            if (root.showAudioSettings || root.showLogs) {
+              root.showAudioSettings = false
+              root.showCodecSettings = false
+              root.showLogs = false
+              root.showSpeedDial = true
+            } else {
+              root.showSpeedDial = !root.showSpeedDial
+            }
+            if (root.showSpeedDial) {
+              root.loadSpeedDial(true)
+            }
+          }
+        }
+
         // Logs Toggle Button
         Button {
           iconText: "📜"
@@ -539,6 +855,7 @@ Panel {
             if (root.showLogs) root.loadLogs()
             if (root.showCodecSettings) root.loadCodecs()
             else if (root.showAudioSettings) root.loadAudioDevices()
+            else if (root.showSpeedDial) root.loadSpeedDial(true)
           }
         }
       }
@@ -865,12 +1182,19 @@ Panel {
       }
 
       // ----------------------------------------------------
-      // VIEW C: STANDARD DIALPAD (When both drawers are false)
+      // VIEW C: STANDARD DIALPAD & OPTIONAL SPEED DIAL PANE
       // ----------------------------------------------------
-      ColumnLayout {
+      RowLayout {
         Layout.fillWidth: true
         Layout.fillHeight: true
         visible: !root.showAudioSettings && !root.showLogs
+        spacing: Style.space(10)
+
+      ColumnLayout {
+        Layout.fillWidth: true
+        Layout.fillHeight: true
+        Layout.preferredWidth: Style.space(366)
+        visible: !root.showSpeedDial || root.speedDialSideBySide
         spacing: Style.space(8)
 
         // Active Call Banner (if in call)
@@ -1235,6 +1559,468 @@ Panel {
             }
           }
         }
+      }
+
+      // Vertical separator when side-by-side
+      Rectangle {
+        visible: root.speedDialSideBySide
+        Layout.fillHeight: true
+        Layout.preferredWidth: 1
+        color: ShellTheme.Color.popups.border
+      }
+
+      // Speed Dial Pane (beside keypad when wide, switchable view when narrow)
+      ColumnLayout {
+        id: speedDialPane
+        visible: root.showSpeedDial
+        Layout.fillWidth: true
+        Layout.fillHeight: true
+        Layout.preferredWidth: Style.space(260)
+        spacing: Style.space(6)
+
+        RowLayout {
+          Layout.fillWidth: true
+          spacing: Style.space(4)
+
+          Button {
+            visible: !root.speedDialSideBySide
+            iconText: ""
+            text: ""
+            tooltipText: "Back to Dialpad"
+            fontSize: Style.font.caption
+            onClicked: root.showSpeedDial = false
+          }
+
+          Text {
+            Layout.fillWidth: true
+            textFormat: Text.PlainText
+            text: "Speed Dial"
+            font.family: Style.font.family
+            font.pixelSize: Style.font.body
+            font.bold: true
+            color: ShellTheme.Color.foreground
+            elide: Text.ElideRight
+          }
+
+          Button {
+            text: "Domain"
+            tooltipText: root.speedDialDomain ? ("BLF domain: " + root.speedDialDomain) : "Set BLF tenant domain"
+            selected: root.speedDialEditingDomain
+            fontSize: Style.font.caption
+            onClicked: {
+              root.speedDialEditingDomain = !root.speedDialEditingDomain
+              root.speedDialEditing = false
+              root.speedDialDomainDraft = root.speedDialDomain
+              root.speedDialError = ""
+            }
+          }
+
+          Button {
+            text: "+ Add"
+            tooltipText: "Add speed dial entry"
+            selected: root.speedDialEditing && root.speedDialEditId === ""
+            fontSize: Style.font.caption
+            onClicked: root.startAddSpeedDial()
+          }
+        }
+
+        // BLF status / domain summary line
+        Text {
+          Layout.fillWidth: true
+          textFormat: Text.PlainText
+          text: root.speedDialDomain
+            ? ("BLF: " + root.speedDialDomain + (root.speedDialBlfAvailable ? " • Live" : " • Unavailable"))
+            : "Set tenant domain to enable BLF"
+          font.family: Style.font.family
+          font.pixelSize: Style.space(10)
+          color: Qt.darker(ShellTheme.Color.foreground, 1.5)
+          elide: Text.ElideRight
+        }
+
+        // Domain configuration form
+        Rectangle {
+          Layout.fillWidth: true
+          visible: root.speedDialEditingDomain
+          radius: Style.cornerRadius
+          color: Style.controlFill(false, false, ShellTheme.Color.foreground, ShellTheme.Color.accent)
+          border.width: 1
+          border.color: ShellTheme.Color.popups.border
+          implicitHeight: domainFormCol.implicitHeight + Style.space(12)
+
+          ColumnLayout {
+            id: domainFormCol
+            anchors.fill: parent
+            anchors.margins: Style.space(6)
+            spacing: Style.space(4)
+
+            Text {
+              Layout.fillWidth: true
+              textFormat: Text.PlainText
+              text: "BLF Tenant Domain"
+              font.family: Style.font.family
+              font.pixelSize: Style.font.caption
+              font.bold: true
+              color: ShellTheme.Color.foreground
+            }
+
+            Rectangle {
+              Layout.fillWidth: true
+              height: Style.space(28)
+              radius: Style.cornerRadius
+              color: "transparent"
+              border.width: 1
+              border.color: ShellTheme.Color.popups.border
+
+              TextInput {
+                anchors.fill: parent
+                anchors.margins: Style.space(4)
+                text: root.speedDialDomainDraft
+                font.family: Style.font.family
+                font.pixelSize: Style.font.caption
+                color: ShellTheme.Color.foreground
+                selectByMouse: true
+                clip: true
+                onTextChanged: root.speedDialDomainDraft = text
+                onAccepted: root.saveSpeedDialDomain()
+              }
+            }
+
+            Text {
+              Layout.fillWidth: true
+              textFormat: Text.PlainText
+              text: "Changing the domain clears existing watch opt-ins."
+              wrapMode: Text.Wrap
+              font.family: Style.font.family
+              font.pixelSize: Style.space(9)
+              color: Qt.darker(ShellTheme.Color.foreground, 1.5)
+            }
+
+            RowLayout {
+              Layout.fillWidth: true
+              spacing: Style.space(4)
+
+              Button {
+                Layout.fillWidth: true
+                text: "Save"
+                fontSize: Style.font.caption
+                enabled: !root.speedDialBusy
+                onClicked: root.saveSpeedDialDomain()
+              }
+
+              Button {
+                Layout.fillWidth: true
+                text: "Cancel"
+                fontSize: Style.font.caption
+                onClicked: {
+                  root.speedDialEditingDomain = false
+                  root.speedDialError = ""
+                }
+              }
+            }
+          }
+        }
+
+        // Add / Edit entry form
+        Rectangle {
+          Layout.fillWidth: true
+          visible: root.speedDialEditing
+          radius: Style.cornerRadius
+          color: Style.controlFill(false, false, ShellTheme.Color.foreground, ShellTheme.Color.accent)
+          border.width: 1
+          border.color: ShellTheme.Color.popups.border
+          implicitHeight: entryFormCol.implicitHeight + Style.space(12)
+
+          ColumnLayout {
+            id: entryFormCol
+            anchors.fill: parent
+            anchors.margins: Style.space(6)
+            spacing: Style.space(4)
+
+            Text {
+              Layout.fillWidth: true
+              textFormat: Text.PlainText
+              text: root.speedDialEditId ? "Edit Entry" : "New Entry"
+              font.family: Style.font.family
+              font.pixelSize: Style.font.caption
+              font.bold: true
+              color: ShellTheme.Color.foreground
+            }
+
+            Rectangle {
+              Layout.fillWidth: true
+              height: Style.space(28)
+              radius: Style.cornerRadius
+              color: "transparent"
+              border.width: 1
+              border.color: ShellTheme.Color.popups.border
+
+              TextInput {
+                id: sdNameInput
+                anchors.fill: parent
+                anchors.margins: Style.space(4)
+                text: root.speedDialEditName
+                font.family: Style.font.family
+                font.pixelSize: Style.font.caption
+                color: ShellTheme.Color.foreground
+                selectByMouse: true
+                clip: true
+                onTextChanged: root.speedDialEditName = text
+
+                Text {
+                  textFormat: Text.PlainText
+                  visible: sdNameInput.text === ""
+                  text: "Name (e.g. Reception)"
+                  font.family: Style.font.family
+                  font.pixelSize: Style.font.caption
+                  color: Qt.darker(ShellTheme.Color.foreground, 1.8)
+                  anchors.verticalCenter: parent.verticalCenter
+                }
+              }
+            }
+
+            Rectangle {
+              Layout.fillWidth: true
+              height: Style.space(28)
+              radius: Style.cornerRadius
+              color: "transparent"
+              border.width: 1
+              border.color: ShellTheme.Color.popups.border
+
+              TextInput {
+                id: sdNumberInput
+                anchors.fill: parent
+                anchors.margins: Style.space(4)
+                text: root.speedDialEditNumber
+                font.family: Style.font.family
+                font.pixelSize: Style.font.caption
+                color: ShellTheme.Color.foreground
+                selectByMouse: true
+                clip: true
+                onTextChanged: {
+                  root.speedDialEditNumber = text
+                  if (!root.isNumericExtension(text)) {
+                    root.speedDialEditWatch = false
+                  }
+                }
+                onAccepted: root.saveSpeedDialEntry()
+
+                Text {
+                  textFormat: Text.PlainText
+                  visible: sdNumberInput.text === ""
+                  text: "Extension or number"
+                  font.family: Style.font.family
+                  font.pixelSize: Style.font.caption
+                  color: Qt.darker(ShellTheme.Color.foreground, 1.8)
+                  anchors.verticalCenter: parent.verticalCenter
+                }
+              }
+            }
+
+            Button {
+              Layout.fillWidth: true
+              text: root.speedDialEditWatch ? "BLF Watch: On" : "BLF Watch: Off"
+              selected: root.speedDialEditWatch
+              enabled: root.speedDialDomain !== "" && root.isNumericExtension(root.speedDialEditNumber)
+              fontSize: Style.font.caption
+              onClicked: root.speedDialEditWatch = !root.speedDialEditWatch
+            }
+
+            RowLayout {
+              Layout.fillWidth: true
+              spacing: Style.space(4)
+
+              Button {
+                Layout.fillWidth: true
+                text: "Save"
+                fontSize: Style.font.caption
+                enabled: !root.speedDialBusy
+                onClicked: root.saveSpeedDialEntry()
+              }
+
+              Button {
+                Layout.fillWidth: true
+                text: "Cancel"
+                fontSize: Style.font.caption
+                onClicked: {
+                  root.speedDialEditing = false
+                  root.speedDialError = ""
+                }
+              }
+            }
+          }
+        }
+
+        // Speed dial error notice
+        RowLayout {
+          Layout.fillWidth: true
+          visible: root.speedDialError !== ""
+          spacing: Style.space(4)
+
+          Text {
+            Layout.fillWidth: true
+            textFormat: Text.PlainText
+            text: root.speedDialError
+            wrapMode: Text.Wrap
+            font.family: Style.font.family
+            font.pixelSize: Style.space(10)
+            color: ShellTheme.Color.warning
+          }
+
+          Button {
+            text: "✕"
+            tooltipText: "Dismiss error"
+            fontSize: Style.space(9)
+            onClicked: root.speedDialError = ""
+          }
+        }
+
+        // Scrollable speed dial list
+        Flickable {
+          id: speedDialFlick
+          Layout.fillWidth: true
+          Layout.fillHeight: true
+          contentWidth: width
+          contentHeight: speedDialRows.implicitHeight
+          clip: true
+          boundsBehavior: Flickable.StopAtBounds
+          flickableDirection: Flickable.VerticalFlick
+          ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+
+          ColumnLayout {
+            id: speedDialRows
+            width: speedDialFlick.width - Style.space(4)
+            spacing: Style.space(6)
+
+            Text {
+              Layout.fillWidth: true
+              visible: speedDialModel.count === 0 && !root.speedDialEditing
+              textFormat: Text.PlainText
+              text: "No speed dial entries yet. Click + Add to save a number."
+              wrapMode: Text.Wrap
+              font.family: Style.font.family
+              font.pixelSize: Style.font.caption
+              color: Qt.darker(ShellTheme.Color.foreground, 1.6)
+            }
+
+            Repeater {
+              model: speedDialModel
+
+              Rectangle {
+                id: sdRow
+                required property string entryId
+                required property string name
+                required property string number
+                required property bool watch
+                required property string state
+                Layout.fillWidth: true
+                implicitHeight: sdRowLayout.implicitHeight + Style.space(10)
+                radius: Style.cornerRadius
+                color: sdRowMouse.pressed
+                  ? Style.pressedFillFor(ShellTheme.Color.foreground, ShellTheme.Color.accent)
+                  : (sdRowMouse.containsMouse || sdDialTarget.activeFocus
+                      ? Style.hoverFillFor(ShellTheme.Color.foreground, ShellTheme.Color.accent)
+                      : "transparent")
+                border.width: 1
+                border.color: sdDialTarget.activeFocus ? ShellTheme.Color.accent : ShellTheme.Color.popups.border
+
+                RowLayout {
+                  id: sdRowLayout
+                  anchors.fill: parent
+                  anchors.margins: Style.space(5)
+                  spacing: Style.space(4)
+
+                  Item {
+                    id: sdDialTarget
+                    Layout.fillWidth: true
+                    Layout.minimumWidth: 0
+                    implicitHeight: sdInfoCol.implicitHeight
+                    activeFocusOnTab: true
+                    Keys.onReturnPressed: root.dial(sdRow.number)
+                    Keys.onEnterPressed: root.dial(sdRow.number)
+                    Keys.onSpacePressed: root.dial(sdRow.number)
+
+                    ColumnLayout {
+                      id: sdInfoCol
+                      anchors.fill: parent
+                      spacing: 1
+
+                      Text {
+                        Layout.fillWidth: true
+                        textFormat: Text.PlainText
+                        text: sdRow.name
+                        font.family: Style.font.family
+                        font.pixelSize: Style.font.caption
+                        font.bold: true
+                        color: ShellTheme.Color.foreground
+                        elide: Text.ElideRight
+                      }
+
+                      RowLayout {
+                        Layout.fillWidth: true
+                        spacing: Style.space(5)
+
+                        Text {
+                          Layout.fillWidth: true
+                          textFormat: Text.PlainText
+                          text: sdRow.number
+                          font.family: Style.font.family
+                          font.pixelSize: Style.space(10)
+                          color: Qt.darker(ShellTheme.Color.foreground, 1.5)
+                          elide: Text.ElideRight
+                        }
+
+                        RowLayout {
+                          visible: sdRow.watch === true
+                          spacing: Style.space(3)
+
+                          Rectangle {
+                            width: 7
+                            height: 7
+                            radius: 4
+                            color: root.speedDialStateColor(sdRow.state)
+                          }
+
+                          Text {
+                            textFormat: Text.PlainText
+                            text: root.speedDialStateLabel(sdRow.state)
+                            font.family: Style.font.family
+                            font.pixelSize: Style.space(10)
+                            color: root.speedDialStateColor(sdRow.state)
+                          }
+                        }
+                      }
+                    }
+
+                    MouseArea {
+                      id: sdRowMouse
+                      anchors.fill: parent
+                      hoverEnabled: true
+                      cursorShape: Qt.PointingHandCursor
+                      onClicked: root.dial(sdRow.number)
+                    }
+                  }
+
+                  Button {
+                    text: "Edit"
+                    tooltipText: "Edit speed dial entry"
+                    fontSize: Style.space(10)
+                    enabled: !root.speedDialBusy
+                    onClicked: root.startEditSpeedDial(sdRow.entryId, sdRow.name, sdRow.number, sdRow.watch)
+                  }
+
+                  Button {
+                    text: "Del"
+                    tooltipText: "Delete speed dial entry"
+                    fontSize: Style.space(10)
+                    enabled: !root.speedDialBusy
+                    onClicked: root.deleteSpeedDialEntry(sdRow.entryId)
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
       }
     }
   }

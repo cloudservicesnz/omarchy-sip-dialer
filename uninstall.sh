@@ -70,9 +70,13 @@ if [[ "$REMOVE_CONF" =~ ^[Yy]$ ]]; then
     rm -f "$HOME/.config/omarchy/sip.json"
     rm -f "$HOME/.config/omarchy/sip_ringer.json" "$HOME/.config/omarchy/sip_recents.json"
     rm -f "$HOME/.config/omarchy/sip_call_state.json"
+    rm -f "$HOME/.config/omarchy/sip_speed_dial.json" "$HOME/.config/omarchy/.sip_speed_dial.lock"
+    if [[ -n "${XDG_RUNTIME_DIR:-}" ]]; then
+        rm -f "$XDG_RUNTIME_DIR/omarchy-dialer/blf.json"
+    fi
     echo "[+] SIP settings removed."
 else
-    echo "[+] SIP settings kept in ~/.baresip and ~/.config/omarchy/sip.json."
+    echo "[+] SIP settings kept in ~/.baresip and ~/.config/omarchy/sip*.json."
 fi
 
 echo ""

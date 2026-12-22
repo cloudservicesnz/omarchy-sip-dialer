@@ -17,11 +17,23 @@ import getpass
 import select
 import tempfile
 import fcntl
+import stat
+import uuid
+from contextlib import contextmanager
 from pathlib import Path
 
 CONFIG_PATH = os.path.expanduser("~/.config/omarchy/sip.json")
 ACCOUNTS_PATH = Path("~/.baresip/accounts").expanduser()
 CALL_STATE_FILE = os.path.expanduser("~/.config/omarchy/sip_call_state.json")
+SPEED_DIAL_PATH = os.path.expanduser("~/.config/omarchy/sip_speed_dial.json")
+SPEED_DIAL_VERSION = 1
+SPEED_DIAL_MAX_ENTRIES = 100
+SPEED_DIAL_MAX_NAME = 64
+SPEED_DIAL_MAX_NUMBER = 64
+SPEED_DIAL_MAX_DOMAIN = 253
+BLF_HEARTBEAT_MAX_AGE_MS = 5000
+BLF_SNAPSHOT_MAX_BYTES = 1024 * 1024
+BLF_VALID_STATES = ("free", "ringing", "busy")
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 4444
 
@@ -839,6 +851,454 @@ def cmd_recents(args):
     return 0
 
 
+def current_account_scope(config=None):
+    cfg = config if isinstance(config, dict) else load_sip_config()
+    username = str(cfg.get("username") or "").strip()
+    server = str(cfg.get("server") or "").strip().lower()
+    raw_port = cfg.get("port", 5060)
+    try:
+        port = int(raw_port)
+    except (TypeError, ValueError):
+        port = 5060
+    transport = str(cfg.get("transport") or "udp").strip().lower() or "udp"
+    scope = {
+        "username": username,
+        "server": server,
+        "port": port,
+        "transport": transport,
+    }
+    key = f"{username}@{server}:{port};{transport}"
+    return scope, key
+
+
+def blf_snapshot_path():
+    runtime_dir = os.environ.get("XDG_RUNTIME_DIR", "").strip()
+    if not runtime_dir:
+        return ""
+    return os.path.join(runtime_dir, "omarchy-dialer", "blf.json")
+
+
+def _has_control_chars(value: str) -> bool:
+    return any(ord(ch) < 32 or ord(ch) == 127 for ch in value)
+
+
+def validate_speed_dial_name(name: str) -> str:
+    if not isinstance(name, str):
+        raise ValueError("Name is required")
+    cleaned = name.strip()
+    if not cleaned:
+        raise ValueError("Name is required")
+    if len(cleaned) > SPEED_DIAL_MAX_NAME:
+        raise ValueError(f"Name must be at most {SPEED_DIAL_MAX_NAME} characters")
+    if _has_control_chars(cleaned):
+        raise ValueError("Name contains invalid control characters")
+    return cleaned
+
+
+def validate_speed_dial_number(number: str) -> str:
+    if not isinstance(number, str):
+        raise ValueError("Number is required")
+    cleaned = number.strip()
+    if not cleaned:
+        raise ValueError("Number is required")
+    if len(cleaned) > SPEED_DIAL_MAX_NUMBER:
+        raise ValueError(f"Number must be at most {SPEED_DIAL_MAX_NUMBER} characters")
+    if _has_control_chars(cleaned) or any(ch in cleaned for ch in ';<>"'):
+        raise ValueError("Number contains invalid characters")
+    if not re.fullmatch(r"[0-9A-Za-z+*#()._@:/ -]+", cleaned) or not re.search(r"[0-9A-Za-z*#]", cleaned):
+        raise ValueError("Number contains unsupported characters")
+    return cleaned
+
+
+def is_numeric_extension(number: str) -> bool:
+    return isinstance(number, str) and bool(re.fullmatch(r"[0-9]{1,16}", number.strip()))
+
+
+def validate_speed_dial_domain(domain: str) -> str:
+    if not isinstance(domain, str):
+        raise ValueError("Domain must be a string")
+    cleaned = domain.strip().lower()
+    if not cleaned:
+        return ""
+    if len(cleaned) > SPEED_DIAL_MAX_DOMAIN:
+        raise ValueError(f"Domain must be at most {SPEED_DIAL_MAX_DOMAIN} characters")
+    if _has_control_chars(cleaned):
+        raise ValueError("Domain contains invalid characters")
+    if not re.fullmatch(
+        r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?",
+        cleaned,
+    ):
+        raise ValueError("Domain must be a valid hostname or tenant domain")
+    return cleaned
+
+
+@contextmanager
+def speed_dial_lock(path=None):
+    store_path = path or SPEED_DIAL_PATH
+    parent = os.path.dirname(store_path) or "."
+    os.makedirs(parent, mode=0o700, exist_ok=True)
+    lock_path = os.path.join(parent, ".sip_speed_dial.lock")
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
+def _validate_bucket(bucket):
+    if not isinstance(bucket, dict):
+        raise ValueError("Speed dial account record is invalid")
+    revision = bucket.get("revision")
+    domain = bucket.get("domain", "")
+    entries = bucket.get("entries")
+    if not isinstance(revision, int) or isinstance(revision, bool) or revision < 0:
+        raise ValueError("Speed dial revision is invalid")
+    validate_speed_dial_domain(domain)
+    if not isinstance(entries, list) or len(entries) > SPEED_DIAL_MAX_ENTRIES:
+        raise ValueError("Speed dial entries list is invalid")
+    seen_ids = set()
+    for entry in entries:
+        if not isinstance(entry, dict):
+            raise ValueError("Speed dial entry is invalid")
+        eid = entry.get("id")
+        if (
+            not isinstance(eid, str)
+            or not eid
+            or len(eid) > 64
+            or _has_control_chars(eid)
+            or eid in seen_ids
+        ):
+            raise ValueError("Speed dial entry id is invalid")
+        seen_ids.add(eid)
+        validate_speed_dial_name(entry.get("name"))
+        validate_speed_dial_number(entry.get("number"))
+        if not isinstance(entry.get("watch"), bool):
+            raise ValueError("Speed dial entry watch flag is invalid")
+
+
+def load_speed_dial_store(path=None):
+    store_path = path or SPEED_DIAL_PATH
+    try:
+        with open(store_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except FileNotFoundError:
+        return {"version": SPEED_DIAL_VERSION, "accounts": {}}
+    except (OSError, ValueError, TypeError) as exc:
+        raise ValueError(f"Could not read speed dial file: {exc}") from exc
+
+    if not isinstance(data, dict) or data.get("version") != SPEED_DIAL_VERSION:
+        raise ValueError("Speed dial file has an unsupported format or version")
+    accounts = data.get("accounts")
+    if not isinstance(accounts, dict):
+        raise ValueError("Speed dial file has an invalid accounts map")
+    for bucket in accounts.values():
+        _validate_bucket(bucket)
+    return data
+
+
+def save_speed_dial_store(store, path=None):
+    store_path = path or SPEED_DIAL_PATH
+    parent = os.path.dirname(store_path) or "."
+    os.makedirs(parent, mode=0o700, exist_ok=True)
+    temp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=parent,
+            prefix=".sip_speed_dial.",
+            delete=False,
+        ) as output:
+            temp_path = output.name
+            os.fchmod(output.fileno(), 0o600)
+            json.dump(store, output, indent=2)
+            output.write("\n")
+            output.flush()
+            os.fsync(output.fileno())
+        os.replace(temp_path, store_path)
+        temp_path = None
+    finally:
+        if temp_path and os.path.exists(temp_path):
+            os.unlink(temp_path)
+
+
+def _get_or_init_bucket(store, scope, scope_key):
+    bucket = store["accounts"].get(scope_key)
+    if bucket is None:
+        return {
+            "scope": dict(scope),
+            "revision": 0,
+            "domain": "",
+            "entries": [],
+        }
+    return bucket
+
+
+def read_blf_snapshot(scope, domain, revision, now_mono_ms=None, snapshot_path=None):
+    path = snapshot_path if snapshot_path is not None else blf_snapshot_path()
+    if not path:
+        return False, {}
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_size > BLF_SNAPSHOT_MAX_BYTES:
+                return False, {}
+            with os.fdopen(fd, "rb") as f:
+                fd = -1
+                raw = f.read(BLF_SNAPSHOT_MAX_BYTES + 1)
+            if len(raw) > BLF_SNAPSHOT_MAX_BYTES:
+                return False, {}
+            snap = json.loads(raw.decode("utf-8"))
+        finally:
+            if fd >= 0:
+                os.close(fd)
+    except (OSError, ValueError, TypeError, UnicodeDecodeError):
+        return False, {}
+
+    if not isinstance(snap, dict) or snap.get("version") != 1:
+        return False, {}
+    snap_scope = snap.get("scope")
+    if not isinstance(snap_scope, dict):
+        return False, {}
+    try:
+        norm_snap_scope = {
+            "username": str(snap_scope.get("username") or "").strip(),
+            "server": str(snap_scope.get("server") or "").strip().lower(),
+            "port": int(snap_scope.get("port", 5060)),
+            "transport": str(snap_scope.get("transport") or "udp").strip().lower() or "udp",
+        }
+    except (TypeError, ValueError):
+        return False, {}
+    if norm_snap_scope != scope:
+        return False, {}
+
+    if snap.get("revision") != revision:
+        return False, {}
+    snap_domain = str(snap.get("domain") or "").strip().lower()
+    if snap_domain != domain:
+        return False, {}
+
+    heartbeat = snap.get("heartbeat_mono_ms")
+    if not isinstance(heartbeat, (int, float)) or isinstance(heartbeat, bool):
+        return False, {}
+    now_ms = (time.monotonic_ns() // 1_000_000) if now_mono_ms is None else now_mono_ms
+    age_ms = now_ms - heartbeat
+    if age_ms < 0 or age_ms > BLF_HEARTBEAT_MAX_AGE_MS:
+        return False, {}
+
+    raw_exts = snap.get("extensions")
+    states = {}
+    if isinstance(raw_exts, dict):
+        for ext, info in raw_exts.items():
+            if not isinstance(ext, str) or not isinstance(info, dict):
+                continue
+            state = info.get("state")
+            deadline = info.get("lease_deadline_mono_ms")
+            if (
+                state in BLF_VALID_STATES
+                and isinstance(deadline, (int, float))
+                and not isinstance(deadline, bool)
+                and now_ms <= deadline
+            ):
+                states[ext] = state
+    return True, states
+
+
+def _format_speed_dial_response(bucket, scope, now_mono_ms=None, snapshot_path=None):
+    domain = bucket.get("domain", "")
+    revision = bucket.get("revision", 0)
+    blf_available, states = read_blf_snapshot(
+        scope, domain, revision, now_mono_ms=now_mono_ms, snapshot_path=snapshot_path
+    )
+    entries = []
+    for entry in bucket.get("entries", []):
+        watch = bool(entry.get("watch"))
+        if watch:
+            state = states.get(entry["number"], "unknown") if blf_available else "unknown"
+        else:
+            state = ""
+        entries.append({
+            "id": entry["id"],
+            "name": entry["name"],
+            "number": entry["number"],
+            "watch": watch,
+            "state": state,
+        })
+    return {
+        "revision": revision,
+        "domain": domain,
+        "entries": entries,
+        "blfAvailable": blf_available,
+    }
+
+
+def speed_dial_list(store_path=None, snapshot_path=None, now_mono_ms=None):
+    scope, scope_key = current_account_scope()
+    store = load_speed_dial_store(store_path)
+    bucket = _get_or_init_bucket(store, scope, scope_key)
+    return _format_speed_dial_response(
+        bucket, scope, now_mono_ms=now_mono_ms, snapshot_path=snapshot_path
+    )
+
+
+def speed_dial_save(name, number, watch, expected_revision, entry_id=None, store_path=None, snapshot_path=None):
+    scope, scope_key = current_account_scope()
+    clean_name = validate_speed_dial_name(name)
+    clean_number = validate_speed_dial_number(number)
+    watch_bool = bool(watch)
+
+    with speed_dial_lock(store_path):
+        store = load_speed_dial_store(store_path)
+        bucket = _get_or_init_bucket(store, scope, scope_key)
+        if bucket["revision"] != expected_revision:
+            raise ValueError("Speed dial entries changed; reload and try again")
+        if watch_bool:
+            if not is_numeric_extension(clean_number):
+                raise ValueError("BLF watch requires a numeric extension")
+            if not bucket["domain"]:
+                raise ValueError("Confirm a tenant domain before enabling BLF watch")
+
+        entries = list(bucket["entries"])
+        if entry_id:
+            updated = None
+            for idx, existing in enumerate(entries):
+                if existing["id"] == entry_id:
+                    updated = {
+                        "id": entry_id,
+                        "name": clean_name,
+                        "number": clean_number,
+                        "watch": watch_bool,
+                    }
+                    entries[idx] = updated
+                    break
+            if updated is None:
+                raise ValueError("Speed dial entry not found")
+            saved_entry = updated
+        else:
+            if len(entries) >= SPEED_DIAL_MAX_ENTRIES:
+                raise ValueError(f"At most {SPEED_DIAL_MAX_ENTRIES} speed dial entries are supported")
+            saved_entry = {
+                "id": uuid.uuid4().hex[:12],
+                "name": clean_name,
+                "number": clean_number,
+                "watch": watch_bool,
+            }
+            entries.append(saved_entry)
+
+        bucket = {
+            "scope": dict(scope),
+            "revision": bucket["revision"] + 1,
+            "domain": bucket["domain"],
+            "entries": entries,
+        }
+        store["accounts"][scope_key] = bucket
+        save_speed_dial_store(store, store_path)
+
+    resp = _format_speed_dial_response(bucket, scope, snapshot_path=snapshot_path)
+    resp["ok"] = True
+    resp["entry"] = saved_entry
+    return resp
+
+
+def speed_dial_delete(entry_id, expected_revision, store_path=None, snapshot_path=None):
+    if not isinstance(entry_id, str) or not entry_id.strip():
+        raise ValueError("Entry id is required")
+    scope, scope_key = current_account_scope()
+
+    with speed_dial_lock(store_path):
+        store = load_speed_dial_store(store_path)
+        bucket = _get_or_init_bucket(store, scope, scope_key)
+        if bucket["revision"] != expected_revision:
+            raise ValueError("Speed dial entries changed; reload and try again")
+        entries = [e for e in bucket["entries"] if e["id"] != entry_id]
+        if len(entries) == len(bucket["entries"]):
+            raise ValueError("Speed dial entry not found")
+
+        bucket = {
+            "scope": dict(scope),
+            "revision": bucket["revision"] + 1,
+            "domain": bucket["domain"],
+            "entries": entries,
+        }
+        store["accounts"][scope_key] = bucket
+        save_speed_dial_store(store, store_path)
+
+    resp = _format_speed_dial_response(bucket, scope, snapshot_path=snapshot_path)
+    resp["ok"] = True
+    return resp
+
+
+def speed_dial_set_domain(domain, expected_revision, store_path=None, snapshot_path=None):
+    scope, scope_key = current_account_scope()
+    clean_domain = validate_speed_dial_domain(domain)
+
+    with speed_dial_lock(store_path):
+        store = load_speed_dial_store(store_path)
+        bucket = _get_or_init_bucket(store, scope, scope_key)
+        if bucket["revision"] != expected_revision:
+            raise ValueError("Speed dial entries changed; reload and try again")
+
+        old_domain = bucket["domain"]
+        entries = [dict(e) for e in bucket["entries"]]
+        if clean_domain != old_domain:
+            for entry in entries:
+                entry["watch"] = False
+            new_revision = bucket["revision"] + 1
+            bucket = {
+                "scope": dict(scope),
+                "revision": new_revision,
+                "domain": clean_domain,
+                "entries": entries,
+            }
+            store["accounts"][scope_key] = bucket
+            save_speed_dial_store(store, store_path)
+
+    resp = _format_speed_dial_response(bucket, scope, snapshot_path=snapshot_path)
+    resp["ok"] = True
+    return resp
+
+
+def cmd_speed_dial(args):
+    try:
+        if args.sd_command == "list":
+            result = speed_dial_list()
+        elif args.sd_command == "save":
+            result = speed_dial_save(
+                name=args.name,
+                number=args.number,
+                watch=args.watch,
+                expected_revision=args.expected_revision,
+                entry_id=args.id,
+            )
+        elif args.sd_command == "delete":
+            result = speed_dial_delete(
+                entry_id=args.id,
+                expected_revision=args.expected_revision,
+            )
+        elif args.sd_command == "set-domain":
+            result = speed_dial_set_domain(
+                domain=args.domain,
+                expected_revision=args.expected_revision,
+            )
+        else:
+            print(json.dumps({"ok": False, "error": "Unknown speed-dial subcommand"}))
+            return 1
+        print(json.dumps(result))
+        return 0
+    except ValueError as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}))
+        return 1
+    except OSError as exc:
+        print(json.dumps({"ok": False, "error": f"Speed dial storage error: {exc}"}))
+        return 1
+
+
 def cmd_monitor(args):
     print("Starting Omarchy Dialer event monitor...")
     ringer = IncomingRinger()
@@ -985,6 +1445,30 @@ def main():
     # Recents
     subparsers.add_parser("recents", help="List recent calls")
 
+    # Speed Dial
+    p_sd = subparsers.add_parser("speed-dial", help="Manage speed dial entries and BLF tenant domain")
+    sd_sub = p_sd.add_subparsers(dest="sd_command", required=True)
+    sd_sub.add_parser("list", help="List speed dial entries with BLF state")
+
+    p_sd_save = sd_sub.add_parser("save", help="Create or update a speed dial entry")
+    p_sd_save.add_argument("--id", default="", help="Existing entry ID to update")
+    p_sd_save.add_argument("--name", required=True, help="Display name")
+    p_sd_save.add_argument("--number", required=True, help="Extension or dialable number")
+    p_sd_save.add_argument("--watch", action=argparse.BooleanOptionalAction, default=False,
+                           help="Watch extension BLF status")
+    p_sd_save.add_argument("--expected-revision", type=int, required=True,
+                           help="Expected speed dial revision")
+
+    p_sd_del = sd_sub.add_parser("delete", help="Delete a speed dial entry")
+    p_sd_del.add_argument("--id", required=True, help="Entry ID to delete")
+    p_sd_del.add_argument("--expected-revision", type=int, required=True,
+                          help="Expected speed dial revision")
+
+    p_sd_dom = sd_sub.add_parser("set-domain", help="Set or clear the BLF tenant domain")
+    p_sd_dom.add_argument("--domain", required=True, help="Tenant domain (empty to clear)")
+    p_sd_dom.add_argument("--expected-revision", type=int, required=True,
+                          help="Expected speed dial revision")
+
     # Logs
     p_logs = subparsers.add_parser("logs", help="Get recent Baresip engine logs")
     p_logs.add_argument("-n", "--lines", type=int, default=50, help="Number of log lines (default: 50)")
@@ -1027,6 +1511,8 @@ def main():
         return cmd_toggle(args)
     elif args.command in ["recents"]:
         return cmd_recents(args)
+    elif args.command == "speed-dial":
+        return cmd_speed_dial(args)
     elif args.command in ["logs"]:
         return cmd_logs(args)
     elif args.command in ["monitor"]:

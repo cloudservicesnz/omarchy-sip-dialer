@@ -9,7 +9,8 @@ Powered by the [`baresip`](https://github.com/baresip/baresip) SIP engine, with 
 ## Features
 
 - 󰏲 **Top bar widget**: a phone icon in the Omarchy status bar. It shows registration status, flashes on incoming calls, and turns green during a call.
-- ⌨ **Dialpad & panel**: open with `SUPER + ALT + P` or by clicking the icon. Includes a 3x4 keypad, DTMF during calls, a live call timer, and recent calls.
+- ⌨ **Dialpad & panel**: open with `SUPER + ALT + P` or by clicking the icon. Includes a 3x4 keypad, DTMF during calls, a live call timer, recent calls, and a collapsible Speed Dial pane.
+- 🟢 **Speed Dial & optional FreeSWITCH BLF**: save, edit, delete, and one-click dial named entries per SIP account, with optional live Busy Lamp Field (`Free`, `Ringing`, `Busy`, or `Unknown`) on FusionPBX and FSPBX.
 - 🎚 **Audio device drawer**: switch microphones and speakers without leaving the dialer. Includes a test chime and a microphone boost.
 - 🌐 **NAT traversal**: STUN and NAT pinhole keepalive, which prevents the one-way or no-audio problem behind home routers and CGNAT.
 - 🔔 **Call monitor**: a background service announces incoming calls with desktop notifications and answer buttons.
@@ -114,10 +115,54 @@ If the top-bar icon doesn't show, run `omarchy-restart-shell`, or log out and ba
 | **Check registration** | `omarchy-dialer status` |
 | **View engine logs** | `omarchy-dialer logs [-n 50]` |
 | **List audio devices** | `omarchy-dialer devices` |
+| **List speed dial entries** | `omarchy-dialer speed-dial list` |
+| **Save speed dial entry** | `omarchy-dialer speed-dial save --name "Reception" --number 101 --expected-revision 0` |
+| **Set BLF tenant domain** | `omarchy-dialer speed-dial set-domain --domain tenant.example.com --expected-revision 0` |
 | **Switch output device** | `omarchy-dialer set-device --output "<device-name>"` |
 | **Switch input device** | `omarchy-dialer set-device --input "<device-name>"` |
 
 The keybinding is in `~/.config/hypr/bindings.lua`. Change or remove it there.
+
+---
+
+## Speed Dial & Optional BLF
+
+Click **Speed Dial** in the dialpad header to expand the Speed Dial pane (beside the keypad on wide screens, or as a switchable view on narrow screens). Entries are stored per SIP account in `~/.config/omarchy/sip_speed_dial.json` (mode `0600`) and work for one-click dialing even without BLF installed.
+
+### Optional BLF setup (FusionPBX / FSPBX)
+
+Standard installs only require the existing packages (`baresip`, `libpulse`, `jq`, `python`). To enable live Busy Lamp Field (`dialog` event subscriptions) for watched numeric extensions:
+
+1. Build and install the optional native Baresip module on Arch Linux:
+   ```bash
+   cd native/blf
+   makepkg -si
+   ```
+   This installs `omarchy_blf.so` into `/usr/lib/baresip/modules/`.
+2. Enable it in `~/.baresip/config` and restart Baresip:
+   ```bash
+   ./install.sh --upgrade
+   ```
+   When `/usr/lib/baresip/modules/omarchy_blf.so` is present, `install.sh` adds a single managed `module_app omarchy_blf.so` line.
+3. Open **Speed Dial → Domain**, confirm your PBX tenant domain, and toggle **BLF Watch: On** on numeric extension entries. Changing the tenant domain clears existing watch opt-ins.
+
+### Understanding `Unknown` BLF status
+
+Watched extensions display **Unknown** whenever live state cannot be verified, including:
+
+- The optional `omarchy_blf.so` module is not installed or Baresip is not registered.
+- The runtime snapshot (`$XDG_RUNTIME_DIR/omarchy-dialer/blf.json`) is missing, has a heartbeat older than 5 seconds, or does not match the active SIP account, tenant domain, or speed dial revision.
+- A watched extension's subscription is pending, denied by PBX policy, expired past its advertised lease, or received malformed/mismatched `dialog-info+xml`.
+
+`Free` means the PBX reported a coherent dialog snapshot with no active dialogs.
+
+### PBX interoperability notes (FusionPBX / FSPBX)
+
+`SUBSCRIBE` requests use the registered account's AOR for `From` and `Contact`, while the `Request-URI` targets `sip:<extension>@<tenant-domain>` (routed via the configured outbound proxy or PBX host/port/transport). Verify Sofia presence management and subscription policy on your FusionPBX or FSPBX test tenant—including distinct extension vs. auth-username accounts and identical extension numbers across tenants—before relying on BLF in production.
+
+### Rebuilding after package upgrades
+
+Because `omarchy_blf.so` links directly against `libbaresip.so`, `libre.so`, and `libxml2.so`, rebuild and reinstall `native/blf/PKGBUILD` (`makepkg -sif`) whenever Arch upgrades those packages to a new ABI version, then restart `baresip.service`.
 
 ---
 

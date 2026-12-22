@@ -20,6 +20,7 @@ PLUGIN_DIR="$HOME/.config/omarchy/plugins/$PLUGIN_ID"
 SIP_JSON="$HOME/.config/omarchy/sip.json"
 SHELL_JSON="$HOME/.config/omarchy/shell.json"
 BINDINGS_LUA="$HOME/.config/hypr/bindings.lua"
+BARESIP_MODULE_DIR="${BARESIP_MODULE_DIR:-/usr/lib/baresip/modules}"
 BIND_LINE='o.bind("SUPER + ALT + P", "SIP Softphone Dialer", "omarchy-dialer toggle")'
 
 die() {
@@ -227,6 +228,15 @@ install -Dm644 "$SCRIPT_DIR/sounds/desk-chirp.wav" "$HOME/.local/share/omarchy-d
 install -Dm644 "$SCRIPT_DIR/sounds/soft-bell.wav" "$HOME/.local/share/omarchy-dialer/soft-bell.wav"
 install -m 755 "$SCRIPT_DIR/bin/omarchy-dialer" "$HOME/.local/bin/omarchy-dialer"
 
+configure_blf_module() {
+    local cfg="$1"
+    if [[ -f "$BARESIP_MODULE_DIR/omarchy_blf.so" ]]; then
+        if ! grep -Eq '^[[:space:]]*module_app[[:space:]]+omarchy_blf\.so([[:space:]]|$)' "$cfg"; then
+            printf '\n# Managed by Omarchy SIP Dialer (optional BLF)\nmodule_app omarchy_blf.so\n' >> "$cfg"
+        fi
+    fi
+}
+
 if $UPGRADE; then
     cfg="$HOME/.baresip/config"
     if ! grep -Eq '^[[:space:]]*ring_aufile[[:space:]]+none[[:space:]]*$' "$cfg"; then
@@ -234,10 +244,12 @@ if $UPGRADE; then
         sed -i -E '/^[[:space:]]*ring_aufile[[:space:]]/d' "$cfg"
         printf '\nring_aufile none\n' >> "$cfg"
     fi
+    configure_blf_module "$cfg"
 else
     echo "[-] Configuring the Baresip engine in ~/.baresip/..."
     mkdir -p "$HOME/.baresip"
     install -m 644 "$SCRIPT_DIR/config/baresip.config.template" "$HOME/.baresip/config"
+    configure_blf_module "$HOME/.baresip/config"
     STUN_PARAMS=""
     if [[ -n "$STUN_SERVER" ]]; then
         STUN_PARAMS=";medianat=stun;stunserver=\"stun:$STUN_SERVER\""
