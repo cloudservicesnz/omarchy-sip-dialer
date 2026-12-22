@@ -7,8 +7,7 @@ url="https://github.com/cloudservicesnz/omarchy-sip-dialer"
 license=('MIT')
 depends=(
   'baresip'
-  'libbaresip.so'
-  're'
+  'libre'
   'libre.so'
   'libxml2'
   'libxml2.so'
