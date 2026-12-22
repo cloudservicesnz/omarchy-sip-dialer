@@ -1,0 +1,9 @@
+[Desktop Entry]
+Name=Omarchy Dialer (tel:)
+Exec=omarchy-dialer dial %u
+Icon=call-start
+Terminal=false
+Type=Application
+NoDisplay=true
+MimeType=x-scheme-handler/tel;
+StartupNotify=false

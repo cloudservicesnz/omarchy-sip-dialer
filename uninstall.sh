@@ -33,6 +33,10 @@ rm -f "$HOME/.local/bin/omarchy-dialer"
 
 echo "[-] Removing the application launcher entry..."
 rm -f "$HOME/.local/share/applications/omarchy-dialer.desktop"
+rm -f "$HOME/.local/share/applications/omarchy-dialer-tel.desktop"
+if command -v update-desktop-database >/dev/null 2>&1; then
+    update-desktop-database "$HOME/.local/share/applications" >/dev/null 2>&1 || true
+fi
 
 echo "[-] Removing the Quickshell widget ($PLUGIN_ID)..."
 if command -v omarchy-plugin-disable >/dev/null 2>&1; then
