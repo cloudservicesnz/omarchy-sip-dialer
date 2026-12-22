@@ -14,6 +14,7 @@ import time
 import subprocess
 import argparse
 import getpass
+from urllib.parse import unquote
 
 CONFIG_PATH = os.path.expanduser("~/.config/omarchy/sip.json")
 CALL_STATE_FILE = os.path.expanduser("~/.config/omarchy/sip_call_state.json")
@@ -327,6 +328,12 @@ def cmd_boost_mic(args):
 
 def cmd_dial(args):
     dest = args.number.strip()
+    if dest.lower().startswith("tel:"):
+        dest = unquote(dest[4:]).split(";", 1)[0].strip()
+        dest = re.sub(r'[\s\(\)\-\.]', '', dest)
+        if not dest or not re.fullmatch(r'\+?[0-9\*#]+', dest):
+            print("Error: invalid tel: URI", file=sys.stderr)
+            return 1
     if not dest:
         print("Error: number required to dial", file=sys.stderr)
         return 1

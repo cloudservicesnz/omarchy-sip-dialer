@@ -260,6 +260,15 @@ mkdir -p "$HOME/.local/share/applications"
 sed -e "s|Exec=omarchy-dialer toggle|Exec=$HOME/.local/bin/omarchy-dialer toggle|g" \
     "$SCRIPT_DIR/services/omarchy-dialer.desktop" > "$HOME/.local/share/applications/omarchy-dialer.desktop"
 chmod 644 "$HOME/.local/share/applications/omarchy-dialer.desktop"
+sed -e "s|Exec=omarchy-dialer dial %u|Exec=$HOME/.local/bin/omarchy-dialer dial %u|g" \
+    "$SCRIPT_DIR/services/omarchy-dialer-tel.desktop" > "$HOME/.local/share/applications/omarchy-dialer-tel.desktop"
+chmod 644 "$HOME/.local/share/applications/omarchy-dialer-tel.desktop"
+if command -v update-desktop-database >/dev/null 2>&1; then
+    update-desktop-database "$HOME/.local/share/applications" >/dev/null 2>&1 || true
+fi
+if command -v xdg-mime >/dev/null 2>&1; then
+    xdg-mime default omarchy-dialer-tel.desktop x-scheme-handler/tel >/dev/null 2>&1 || true
+fi
 
 # Place the widget in the top bar's right-hand section.
 echo "[-] Adding the widget to the top bar..."
