@@ -14,7 +14,7 @@ Powered by the [`baresip`](https://github.com/baresip/baresip) SIP engine, with 
 - 🎚 **Audio device drawer**: switch microphones and speakers without leaving the dialer. Includes a test chime and a microphone boost.
 - 🌐 **NAT traversal**: STUN and NAT pinhole keepalive, which prevents the one-way or no-audio problem behind home routers and CGNAT.
 - 🔔 **Call monitor**: a background service announces incoming calls with desktop notifications and answer buttons.
-- 💻 **CLI**: `omarchy-dialer` with `dial`, `hangup`, `answer`, `dtmf`, `status`, `devices`, `set-device`, `test-audio`, `logs`, and `monitor`.
+- 💻 **CLI**: `omarchy-dialer` with `dial`, `hangup`, `answer`, `dtmf`, `status`, `speed-dial`, `codecs`, `set-codecs`, `devices`, `set-device`, `test-audio`, `logs`, and `monitor`.
 - 📜 **Live logs and call errors**: a log drawer in the panel, and a banner that explains failed calls (404, busy, and similar).
 
 ---
@@ -133,7 +133,7 @@ Click **Speed Dial** in the dialpad header to expand the Speed Dial pane (beside
 
 Standard installs only require the existing packages (`baresip`, `libpulse`, `jq`, `python`). To enable live Busy Lamp Field (`dialog` event subscriptions) for watched numeric extensions:
 
-1. Build and install the optional native Baresip module on Arch Linux:
+1. Build and install the optional native Baresip module on Arch Linux (requires `baresip`, `libre`, and `libxml2`, with `cmake` and `pkgconf` to build):
    ```bash
    cd native/blf
    makepkg -si
@@ -172,7 +172,7 @@ Because `omarchy_blf.so` links directly against `libbaresip.so`, `libre.so`, and
 ./uninstall.sh
 ```
 
-This stops the services and removes the CLI, widget, launcher entry, top-bar placement, and keybinding. It asks before deleting your SIP settings. It leaves the pacman packages installed.
+This stops the services and removes the CLI, widget, launcher entry, top-bar placement, and keybinding. It asks before deleting your SIP settings (`~/.baresip` and `~/.config/omarchy/sip*.json`, including `sip_speed_dial.json` and `$XDG_RUNTIME_DIR/omarchy-dialer/blf.json`). Keeping settings preserves `sip_speed_dial.json`. It leaves the pacman packages installed.
 
 ---
 
