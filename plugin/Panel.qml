@@ -52,7 +52,7 @@ Panel {
   property bool speedDialEditingDomain: false
   property string speedDialDomainDraft: ""
   readonly property bool speedDialVisible: root.opened && root.showSpeedDial && !root.showAudioSettings && !root.showLogs
-  readonly property real panelAvailableWidth: (panel.fittedContentWidth !== undefined && panel.fittedContentWidth > 0) ? panel.fittedContentWidth : panel.width
+  readonly property real panelAvailableWidth: panel.fittedContentWidth(panel.contentWidth)
   readonly property bool speedDialSideBySide: root.showSpeedDial && !root.showAudioSettings && !root.showLogs && root.panelAvailableWidth >= Style.space(620)
   readonly property bool speedDialBusy: speedDialSaveProcess.running || speedDialDeleteProcess.running || speedDialDomainProcess.running
 
@@ -725,12 +725,11 @@ Panel {
     owner: root
     bar: root.bar
     open: root.opened
-    contentWidth: (root.showSpeedDial && !root.showAudioSettings && !root.showLogs) ? Style.space(660) : Style.space(390)
+    contentWidth: (root.showSpeedDial && !root.showAudioSettings && !root.showLogs) ? Style.space(660) : Style.space(500)
     contentHeight: Style.space(520)
 
     ColumnLayout {
       anchors.fill: parent
-      anchors.margins: Style.spacing.popupPadding
       spacing: Style.space(10)
 
       // Header Bar
@@ -749,10 +748,12 @@ Panel {
 
         ColumnLayout {
           Layout.fillWidth: true
+          Layout.minimumWidth: 0
           spacing: 1
 
           Text {
-
+            Layout.fillWidth: true
+            elide: Text.ElideRight
             textFormat: Text.PlainText
             text: "SIP Softphone"
             font.family: Style.font.family
@@ -762,6 +763,7 @@ Panel {
           }
 
           RowLayout {
+            Layout.fillWidth: true
             spacing: Style.space(4)
 
             Rectangle {
@@ -772,7 +774,8 @@ Panel {
             }
 
             Text {
-
+              Layout.fillWidth: true
+              elide: Text.ElideRight
               textFormat: Text.PlainText
               text: root.isInCall 
                 ? (root.connectedAudioCall ? "In Call (" + root.formatTime(root.callSeconds) + ")" : root.callLabel)
@@ -1193,14 +1196,15 @@ Panel {
       ColumnLayout {
         Layout.fillWidth: true
         Layout.fillHeight: true
-        Layout.preferredWidth: Style.space(366)
+        Layout.minimumWidth: 0
+        Layout.preferredWidth: root.speedDialSideBySide ? Style.space(350) : -1
         visible: !root.showSpeedDial || root.speedDialSideBySide
         spacing: Style.space(8)
 
         // Active Call Banner (if in call)
         Rectangle {
           Layout.fillWidth: true
-          height: Style.space(36)
+          Layout.preferredHeight: Style.space(36)
           visible: root.isInCall
           radius: Style.cornerRadius
           color: Qt.rgba(0.14, 0.77, 0.37, 0.15)
@@ -1238,7 +1242,7 @@ Panel {
         // Call State / Error Notice Banner
         Rectangle {
           Layout.fillWidth: true
-          height: Style.space(34)
+          Layout.preferredHeight: Style.space(34)
           visible: !root.isInCall && root.lastMessage !== ""
           radius: Style.cornerRadius
           color: root.isError ? Qt.rgba(0.94, 0.27, 0.27, 0.15) : Qt.rgba(0.23, 0.51, 0.96, 0.15)
@@ -1288,7 +1292,7 @@ Panel {
         // Number Display & Backspace Field
         Rectangle {
           Layout.fillWidth: true
-          height: Style.space(42)
+          Layout.preferredHeight: Style.space(42)
           radius: Style.cornerRadius
           color: Style.controlFill(false, false, ShellTheme.Color.foreground, ShellTheme.Color.accent)
           border.width: 1
@@ -1370,7 +1374,7 @@ Panel {
 
             delegate: Rectangle {
               Layout.fillWidth: true
-              height: Style.space(46)
+              Layout.preferredHeight: Style.space(46)
               radius: Style.cornerRadius
               color: padMouse.pressed ? Style.pressedFillFor(ShellTheme.Color.foreground, ShellTheme.Color.accent)
                     : (padMouse.containsMouse ? Style.hoverFillFor(ShellTheme.Color.foreground, ShellTheme.Color.accent) : "transparent")
@@ -1528,7 +1532,7 @@ Panel {
 
               delegate: Rectangle {
                 Layout.fillWidth: true
-                height: Style.space(26)
+                Layout.preferredHeight: Style.space(26)
                 radius: Style.cornerRadius
                 color: recMouse.containsMouse ? Style.hoverFillFor(ShellTheme.Color.foreground, ShellTheme.Color.accent) : "transparent"
                 border.width: 1
@@ -1575,7 +1579,8 @@ Panel {
         visible: root.showSpeedDial
         Layout.fillWidth: true
         Layout.fillHeight: true
-        Layout.preferredWidth: Style.space(260)
+        Layout.minimumWidth: 0
+        Layout.preferredWidth: root.speedDialSideBySide ? Style.space(250) : -1
         spacing: Style.space(6)
 
         RowLayout {
