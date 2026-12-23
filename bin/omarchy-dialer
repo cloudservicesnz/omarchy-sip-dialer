@@ -567,7 +567,12 @@ def list_audio_devices():
     sel_input = config.get("audio_input", "")
     sel_output = config.get("audio_output", "")
 
-    outputs = []
+    outputs = [{
+        "name": "default",
+        "description": "System default (follow PipeWire)",
+        "volume": "",
+        "is_default": not sel_output,
+    }]
     for s in sinks:
         name = s.get("name", "")
         desc = s.get("description", name)
@@ -579,7 +584,12 @@ def list_audio_devices():
             "is_default": s.get("state") == "RUNNING" or (name == sel_output)
         })
 
-    inputs = []
+    inputs = [{
+        "name": "default",
+        "description": "System default (follow PipeWire)",
+        "volume": "",
+        "is_default": not sel_input,
+    }]
     for src in sources:
         name = src.get("name", "")
         if ".monitor" in name:
@@ -600,8 +610,8 @@ def list_audio_devices():
         "ring_tones": available_ring_tones(),
         "inputs": inputs,
         "outputs": outputs,
-        "selected_input": sel_input or (inputs[0]["name"] if inputs else ""),
-        "selected_output": sel_output or (outputs[0]["name"] if outputs else ""),
+        "selected_input": sel_input or "default",
+        "selected_output": sel_output or "default",
     }
 
 
@@ -613,26 +623,37 @@ def cmd_devices(args):
 
 def restore_audio_devices(client):
     config = load_sip_config()
-    if not (config.get("audio_output") or config.get("audio_input")):
-        return
-    devices = list_audio_devices()
-    for key, group, command in (("audio_output", "outputs", "auplay"),
-                                ("audio_input", "inputs", "ausrc")):
-        name = config.get(key)
-        if name and any(d["name"] == name for d in devices[group]):
+    saved_output = config.get("audio_output") or ""
+    saved_input = config.get("audio_input") or ""
+    need_list = bool((saved_output and saved_output != "default") or (saved_input and saved_input != "default"))
+    devices = list_audio_devices() if need_list else {"outputs": [], "inputs": []}
+    for name, group, command in ((saved_output, "outputs", "auplay"),
+                                 (saved_input, "inputs", "ausrc")):
+        if name and name != "default" and any(d["name"] == name for d in devices[group]):
             client.send_command(command, "pulse," + name)
+        else:
+            # Follow current PipeWire default when unset or pinned device is disconnected.
+            client.send_command(command, "pulse")
 
 
 def cmd_set_device(args):
     config = load_sip_config()
     client = BaresipClient()
 
-    if args.input:
-        config["audio_input"] = args.input
-        client.send_command("ausrc", f"pulse,{args.input}")
-    if args.output:
-        config["audio_output"] = args.output
-        client.send_command("auplay", f"pulse,{args.output}")
+    if args.input is not None:
+        if args.input in ("", "default"):
+            config["audio_input"] = ""
+            client.send_command("ausrc", "pulse")
+        else:
+            config["audio_input"] = args.input
+            client.send_command("ausrc", f"pulse,{args.input}")
+    if args.output is not None:
+        if args.output in ("", "default"):
+            config["audio_output"] = ""
+            client.send_command("auplay", "pulse")
+        else:
+            config["audio_output"] = args.output
+            client.send_command("auplay", f"pulse,{args.output}")
 
     save_sip_config(config)
     print("Updated audio device settings.")
@@ -1409,6 +1430,10 @@ def cmd_monitor(args):
             with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
                 s.connect((DEFAULT_HOST, DEFAULT_PORT))
                 print("Connected to baresip event stream.", flush=True)
+                try:
+                    restore_audio_devices(BaresipClient())
+                except Exception:
+                    pass
                 buffer = b""
                 while True:
                     ringer.tick()
