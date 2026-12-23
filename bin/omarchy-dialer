@@ -1357,29 +1357,54 @@ def network_route_signature():
 
 
 class RouteWatcher:
-    """Restarts baresip.service when routes/VPN interfaces change while idle."""
+    """Restarts baresip.service when routes/VPN change or system wakes while idle."""
 
-    def __init__(self, poll_interval=3.0, debounce=4.0, cooldown=10.0):
+    def __init__(self, poll_interval=3.0, debounce=4.0, cooldown=10.0, resume_gap=15.0):
         self.poll_interval = poll_interval
         self.debounce = debounce
         self.cooldown = cooldown
+        self.resume_gap = resume_gap
         self._last_poll = 0.0
+        self._last_mono = time.monotonic()
+        self._last_wall = time.time()
+        self._resume_pending = False
         self._stable_sig = network_route_signature()
         self._pending_sig = None
         self._pending_since = 0.0
         self._last_restart = -cooldown
 
-    def check(self, active_call=False, now=None):
+    def check(self, active_call=False, now=None, wall_now=None):
         now = time.monotonic() if now is None else now
+        wall_now = time.time() if wall_now is None else wall_now
         if now - self._last_poll < self.poll_interval:
             return False
         self._last_poll = now
+
+        # CLOCK_MONOTONIC pauses during suspend on Linux while wall clock advances.
+        wall_delta = wall_now - self._last_wall
+        mono_delta = now - self._last_mono
+        self._last_wall = wall_now
+        self._last_mono = now
+        if wall_delta - mono_delta >= self.resume_gap:
+            self._resume_pending = True
 
         sig = network_route_signature()
         if sig is None:
             # Offline: wait until a default route returns before triggering a restart.
             self._pending_sig = None
             return False
+
+        if self._resume_pending:
+            if now - self._last_restart < self.cooldown:
+                return False
+            is_busy = active_call() if callable(active_call) else active_call
+            if is_busy:
+                return False
+            self._resume_pending = False
+            self._stable_sig = sig
+            self._pending_sig = None
+            self._last_restart = now
+            return True
 
         if sig == self._stable_sig:
             self._pending_sig = None
