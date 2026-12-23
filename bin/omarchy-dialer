@@ -10,6 +10,7 @@ import os
 import re
 import json
 import socket
+import select
 import time
 import subprocess
 import argparse
@@ -482,15 +483,122 @@ def cmd_recents(args):
     return 0
 
 
+def network_route_signature():
+    """Return a stable summary of active default routes and global IPv4 addresses.
+
+    Returns None when offline (no default routes). Pure local netlink reads via
+    `ip` so it never blocks on DNS inside the monitor loop.
+    """
+    parts = []
+    for cmd in (
+        ["ip", "-4", "route", "show", "default"],
+        ["ip", "-6", "route", "show", "default"],
+        ["ip", "-4", "-o", "addr", "show", "scope", "global"],
+    ):
+        try:
+            out = subprocess.check_output(
+                cmd, text=True, stderr=subprocess.DEVNULL, timeout=2
+            ).strip()
+        except Exception:
+            return None
+        lines = sorted(line.strip() for line in out.splitlines() if line.strip())
+        if cmd[1] in ("-4", "-6") and cmd[2] == "route":
+            parts.append(tuple(lines))
+        else:
+            # Strip volatile lifetime fields (valid_lft/forever) from addr output.
+            parts.append(tuple(line.split("\\", 1)[0].strip() for line in lines))
+    if not parts[0] and not parts[1]:
+        return None
+    return tuple(parts)
+
+
+class RouteWatcher:
+    """Restarts baresip.service when routes/VPN interfaces change while idle."""
+
+    def __init__(self, poll_interval=3.0, debounce=4.0, cooldown=10.0):
+        self.poll_interval = poll_interval
+        self.debounce = debounce
+        self.cooldown = cooldown
+        self._last_poll = 0.0
+        self._stable_sig = network_route_signature()
+        self._pending_sig = None
+        self._pending_since = 0.0
+        self._last_restart = -cooldown
+
+    def check(self, active_call=False, now=None):
+        now = time.monotonic() if now is None else now
+        if now - self._last_poll < self.poll_interval:
+            return False
+        self._last_poll = now
+
+        sig = network_route_signature()
+        if sig is None:
+            # Offline: wait until a default route returns before triggering a restart.
+            self._pending_sig = None
+            return False
+
+        if sig == self._stable_sig:
+            self._pending_sig = None
+            return False
+
+        if sig != self._pending_sig:
+            self._pending_sig = sig
+            self._pending_since = now
+            return False
+
+        if now - self._pending_since < self.debounce:
+            return False
+
+        if now - self._last_restart < self.cooldown:
+            return False
+
+        is_busy = active_call() if callable(active_call) else active_call
+        if is_busy:
+            return False
+
+        self._stable_sig = sig
+        self._pending_sig = None
+        self._last_restart = now
+        return True
+
+
+def _has_active_call():
+    try:
+        client = BaresipClient()
+        res = client.send_command("listcalls")
+        if not res.get("ok"):
+            return True
+        data = res.get("data", "")
+        if "Active calls (" not in data:
+            return True
+        count_str = data.split("Active calls (", 1)[1].split(")", 1)[0]
+        return int(count_str) > 0
+    except Exception:
+        return True
+
+
 def cmd_monitor(args):
-    print("Starting Omarchy Dialer event monitor...")
+    print("Starting Omarchy Dialer event monitor...", flush=True)
+    route_watcher = RouteWatcher()
+    in_call = False
     while True:
         try:
             with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
                 s.connect((DEFAULT_HOST, DEFAULT_PORT))
-                print("Connected to baresip event stream.")
+                print("Connected to baresip event stream.", flush=True)
                 buffer = b""
                 while True:
+                    readable, _, _ = select.select([s], [], [], 1.0)
+                    if not readable:
+                        if route_watcher.check(
+                            active_call=lambda: in_call or _has_active_call()
+                        ):
+                            print("Network route changed; restarting baresip.service...", flush=True)
+                            subprocess.run(
+                                ["systemctl", "--user", "restart", "baresip.service"],
+                                check=False,
+                            )
+                        continue
                     chunk = s.recv(4096)
                     if not chunk:
                         break
@@ -505,6 +613,7 @@ def cmd_monitor(args):
                                 param = ev.get("param", "")
 
                                 if event_type == "CALL_INCOMING":
+                                    in_call = True
                                     caller = peer.replace("sip:", "").split("@")[0]
                                     save_call_state({
                                         "phase": "incoming",
@@ -524,6 +633,7 @@ def cmd_monitor(args):
                                     ], check=False)
 
                                 elif event_type in ["CALL_PROGRESS"]:
+                                    in_call = True
                                     save_call_state({
                                         "phase": "progress",
                                         "dest": peer,
@@ -533,6 +643,7 @@ def cmd_monitor(args):
                                     })
 
                                 elif event_type in ["CALL_RINGING"]:
+                                    in_call = True
                                     save_call_state({
                                         "phase": "ringing",
                                         "dest": peer,
@@ -542,6 +653,7 @@ def cmd_monitor(args):
                                     })
 
                                 elif event_type in ["CALL_ESTABLISHED"]:
+                                    in_call = True
                                     save_call_state({
                                         "phase": "established",
                                         "dest": peer,
@@ -551,6 +663,7 @@ def cmd_monitor(args):
                                     })
 
                                 elif event_type in ["CALL_CLOSED"]:
+                                    in_call = False
                                     reason = param or "Call terminated"
                                     is_err = any(w in reason.lower() for w in ["required", "failed", "busy", "rejected", "40", "50", "timeout"])
                                     save_call_state({
