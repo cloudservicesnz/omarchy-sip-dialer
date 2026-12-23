@@ -1,10 +1,10 @@
 [Unit]
 Description=Baresip SIP Daemon for Omarchy
-After=pipewire.service pipewire-pulse.service network-online.target
-Wants=network-online.target
+After=pipewire.service pipewire-pulse.service
 
 [Service]
 Type=simple
+ExecStartPre=/bin/sh -c 'for i in $(seq 1 30); do (ip -4 route show default; ip -6 route show default) | grep -q . && exit 0; sleep 1; done; exit 1'
 ExecStart=/usr/bin/baresip -f %h/.baresip
 Restart=always
 RestartSec=3
