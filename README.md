@@ -34,7 +34,7 @@ The installer installs `baresip`, `libpulse`, `jq`, and `python` if they're miss
 
 This fork of [max38tech/omarchy-sip-dialer](https://github.com/max38tech/omarchy-sip-dialer) keeps the SIP command line, user services and Omarchy Shell widget together. It adds confirmed hang-up, separate incoming ringer outputs and volume, and a synthesized desk-phone ringtone.
 
-The Audio drawer has selectors for call audio, ringer output and ringtone. Use **Test Ringer** to preview Desk Chirp or Soft Bell at the selected volume and output. Incoming calls ring on available built-in speakers and a headset by default at 65%. Enable STUN only if your provider supplies a working STUN server.
+The Audio drawer has selectors for call audio, ringer output and ringtone. Choose **System default (follow PipeWire)** to track the current system mic or speaker; if a pinned device is unavailable, the monitor falls back to the PipeWire default. Use **Test Ringer** to preview Desk Chirp or Soft Bell at the selected volume and output. Incoming calls ring on available built-in speakers and a headset by default at 65%. Enable STUN only if your provider supplies a working STUN server.
 
 Open **Audio → Codec Priority** to reorder the codecs configured for your SIP account. New accounts offer G.722, G.711 A-law and G.711 μ-law in that order. Select **Apply (Restart SIP)** while idle to save the order and restart Baresip. Accounts using Baresip's automatic codec list display that setting in the panel.
 
@@ -128,7 +128,7 @@ The keybinding is in `~/.config/hypr/bindings.lua`. Change or remove it there.
 
 ## Speed Dial & Optional BLF
 
-Click **Speed Dial** in the dialpad header to expand the Speed Dial pane (beside the keypad on wide screens, or as a switchable view on narrow screens). Entries are stored per SIP account in `~/.config/omarchy/sip_speed_dial.json` (mode `0600`) and work for one-click dialing even without BLF installed.
+Click **Speed Dial** in the dialpad header to expand the Speed Dial pane (beside the keypad on wide screens, or as a switchable view on narrow screens). Entries are stored per SIP account in `~/.config/omarchy/sip_speed_dial.json` (mode `0600`) and work for one-click dialing even without BLF installed. Type into the dialpad input to filter entries by name or number; when the search box is clear, entries are paginated at seven per page.
 
 ### Optional BLF setup (FusionPBX / FSPBX)
 
@@ -179,7 +179,7 @@ This stops the services and removes the CLI, widget, launcher entry, `tel:` sche
 
 ## Troubleshooting
 
-- **Not registered:** `omarchy-dialer status`, then `journalctl --user -u baresip.service -n 50 --no-pager`. Check the password, transport, and port first.
+- **Not registered:** `omarchy-dialer status`, then `journalctl --user -u baresip.service -n 50 --no-pager`. Check the password, transport, and port first. At startup, `baresip.service` waits up to 30s for a default route before launching. While idle, the monitor restarts `baresip.service` after network/VPN route changes and after suspend/resume (even if the IP is unchanged).
 - **Connected but no audio (`0 bit/s RX`):** the NAT modules must load before `account.so`. The shipped config already does this. Don't reorder `config/baresip.config.template`.
 - **Widget not in the bar:** run `omarchy-shell shell rescanPlugins`, then `omarchy-plugin-enable <user>.dialer right --index 0`.
 - **Updating an existing install:** use `./install.sh --upgrade` to retain account and audio settings.
