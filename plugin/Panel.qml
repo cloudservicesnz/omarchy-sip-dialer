@@ -60,6 +60,34 @@ Panel {
     id: speedDialModel
   }
 
+  readonly property int speedDialPageSize: 7
+  property int speedDialPage: 0
+  readonly property int speedDialTotalPages: Math.max(1, Math.ceil(speedDialModel.count / root.speedDialPageSize))
+  readonly property int speedDialPageStart: Math.min(root.speedDialPage, Math.max(0, root.speedDialTotalPages - 1)) * root.speedDialPageSize
+  readonly property int speedDialPageWindowStart: {
+    if (root.speedDialTotalPages <= 5) return 0
+    return Math.max(0, Math.min(root.speedDialPage - 2, root.speedDialTotalPages - 5))
+  }
+  readonly property int speedDialPageWindowCount: Math.min(5, root.speedDialTotalPages)
+  property int speedDialVersion: 0
+  readonly property string speedDialQuery: (root.dialNumber || "").trim().toLowerCase()
+  function speedDialMatches(name, number) {
+    if (root.speedDialQuery === "") return true
+    var q = root.speedDialQuery
+    return String(name || "").toLowerCase().indexOf(q) !== -1 ||
+           String(number || "").toLowerCase().indexOf(q) !== -1
+  }
+  readonly property int speedDialMatchCount: {
+    void(root.speedDialVersion)
+    if (root.speedDialQuery === "") return speedDialModel.count
+    var n = 0
+    for (var i = 0; i < speedDialModel.count; ++i) {
+      var row = speedDialModel.get(i)
+      if (root.speedDialMatches(row.name, row.number)) n++
+    }
+    return n
+  }
+
   function speedDialStateLabel(state) {
     if (state === "free") return "Free"
     if (state === "ringing") return "Ringing"
@@ -118,6 +146,11 @@ Panel {
         if (existing.state !== itemState) speedDialModel.setProperty(i, "state", itemState)
       }
     }
+    var maxPage = Math.max(0, Math.ceil(speedDialModel.count / root.speedDialPageSize) - 1)
+    if (root.speedDialPage > maxPage) {
+      root.speedDialPage = maxPage
+    }
+    root.speedDialVersion += 1
   }
 
   function clearStaleSpeedDialLamps() {
@@ -1321,7 +1354,7 @@ Panel {
 
                 textFormat: Text.PlainText
                 visible: numberInput.text === ""
-                text: "Enter number or ext..."
+                text: "Number or search..."
                 font.family: Style.font.family
                 font.pixelSize: Style.font.body
                 color: Qt.darker(ShellTheme.Color.foreground, 1.8)
@@ -1898,9 +1931,11 @@ Panel {
 
             Text {
               Layout.fillWidth: true
-              visible: speedDialModel.count === 0 && !root.speedDialEditing
+              visible: (speedDialModel.count === 0 || (root.speedDialQuery !== "" && root.speedDialMatchCount === 0)) && !root.speedDialEditing
               textFormat: Text.PlainText
-              text: "No speed dial entries yet. Click + Add to save a number."
+              text: speedDialModel.count === 0
+                ? "No speed dial entries yet. Click + Add to save a number."
+                : ("No speed dials matching \"" + root.dialNumber.trim() + "\".")
               wrapMode: Text.Wrap
               font.family: Style.font.family
               font.pixelSize: Style.font.caption
@@ -1912,11 +1947,15 @@ Panel {
 
               Rectangle {
                 id: sdRow
+                required property int index
                 required property string entryId
                 required property string name
                 required property string number
                 required property bool watch
                 required property string state
+                visible: root.speedDialQuery !== ""
+                  ? root.speedDialMatches(sdRow.name, sdRow.number)
+                  : (sdRow.index >= root.speedDialPageStart && sdRow.index < root.speedDialPageStart + root.speedDialPageSize)
                 Layout.fillWidth: true
                 implicitHeight: sdRowLayout.implicitHeight + Style.space(10)
                 radius: Style.cornerRadius
@@ -2024,6 +2063,57 @@ Panel {
               }
             }
           }
+        }
+
+        // Pagination bar (up to 5 page numbers visible on the bottom row)
+        RowLayout {
+          Layout.fillWidth: true
+          Layout.topMargin: Style.space(2)
+          visible: root.speedDialQuery === "" && root.speedDialTotalPages > 1
+          spacing: Style.space(4)
+
+          Item { Layout.fillWidth: true }
+
+          Button {
+            text: "‹"
+            tooltipText: "Previous page"
+            fontSize: Style.space(10)
+            enabled: root.speedDialPage > 0
+            onClicked: {
+              root.speedDialPage = Math.max(0, root.speedDialPage - 1)
+              speedDialFlick.contentY = 0
+            }
+          }
+
+          Repeater {
+            model: root.speedDialPageWindowCount
+
+            Button {
+              required property int index
+              readonly property int pageIdx: root.speedDialPageWindowStart + index
+              text: String(pageIdx + 1)
+              tooltipText: "Page " + (pageIdx + 1)
+              fontSize: Style.space(10)
+              selected: pageIdx === root.speedDialPage
+              onClicked: {
+                root.speedDialPage = pageIdx
+                speedDialFlick.contentY = 0
+              }
+            }
+          }
+
+          Button {
+            text: "›"
+            tooltipText: "Next page"
+            fontSize: Style.space(10)
+            enabled: root.speedDialPage < root.speedDialTotalPages - 1
+            onClicked: {
+              root.speedDialPage = Math.min(root.speedDialTotalPages - 1, root.speedDialPage + 1)
+              speedDialFlick.contentY = 0
+            }
+          }
+
+          Item { Layout.fillWidth: true }
         }
       }
       }
