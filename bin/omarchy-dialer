@@ -1430,10 +1430,6 @@ def cmd_monitor(args):
             with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
                 s.connect((DEFAULT_HOST, DEFAULT_PORT))
                 print("Connected to baresip event stream.", flush=True)
-                try:
-                    restore_audio_devices(BaresipClient())
-                except Exception:
-                    pass
                 buffer = b""
                 while True:
                     ringer.tick()
@@ -1531,6 +1527,7 @@ def cmd_monitor(args):
             time.sleep(3)
         finally:
             ringer.stop()
+            time.sleep(1)
 
 
 def main():
