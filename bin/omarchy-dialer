@@ -19,6 +19,116 @@ CONFIG_PATH = os.path.expanduser("~/.config/omarchy/sip.json")
 CALL_STATE_FILE = os.path.expanduser("~/.config/omarchy/sip_call_state.json")
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 4444
+DEFAULT_PBX_CODES = {
+    "dnd_on": "*78",
+    "dnd_off": "*79",
+    "record": "*2",
+    "park": "*5900",
+    "pickup": "**",
+    "voicemail": "*97",
+}
+PBX_CODE_KEYS = tuple(DEFAULT_PBX_CODES.keys())
+PBX_CODE_MAX_LEN = 32
+
+
+def load_pbx_codes(cfg=None):
+    data = cfg if isinstance(cfg, dict) else load_sip_config()
+    raw = data.get("pbx_codes")
+    codes = dict(DEFAULT_PBX_CODES)
+    if isinstance(raw, dict):
+        for key in PBX_CODE_KEYS:
+            if key in raw and isinstance(raw[key], str):
+                codes[key] = raw[key].strip()
+    return codes
+
+
+def validate_pbx_code(value: str) -> str:
+    if not isinstance(value, str):
+        raise ValueError("PBX code must be a string")
+    cleaned = value.strip()
+    if len(cleaned) > PBX_CODE_MAX_LEN:
+        raise ValueError(f"PBX code must be at most {PBX_CODE_MAX_LEN} characters")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
+        raise ValueError("PBX code contains invalid control characters")
+    if cleaned and not re.fullmatch(r"[0-9A-Za-z*#+._@-]+", cleaned):
+        raise ValueError("PBX code contains unsupported characters")
+    return cleaned
+
+
+def build_sip_uri(dest: str, server: str) -> str:
+    raw = dest.strip()
+    if raw.lower().startswith("tel:"):
+        raw = unquote(raw[4:]).split(";", 1)[0].strip()
+        raw = re.sub(r'[\s\(\)\-\.]', '', raw)
+        if not raw or not re.fullmatch(r'\+?[0-9\*#]+', raw):
+            raise ValueError("Invalid tel: URI")
+    if not raw:
+        raise ValueError("Destination number required")
+    if "@" not in raw:
+        clean_number = re.sub(r'[\s\(\)\-\.]', '', raw)
+        if not server:
+            raise ValueError("No SIP server configured. Please configure ~/.config/omarchy/sip.json")
+        return f"sip:{clean_number}@{server}"
+    if not raw.lower().startswith("sip:"):
+        return f"sip:{raw.replace(' ', '')}"
+    return raw.replace(" ", "")
+
+
+def parse_active_calls(calls_data: str, ok: bool = True):
+    data = calls_data or ""
+    counts = re.findall(r"Active calls \((\d+)\)", data)
+    verified = bool(ok and counts)
+    calls = []
+    line_re = re.compile(
+        r"^(>)?\s*\[line\s+(\d+),\s*id\s+([^\]]+)\]\s+(\d+:\d+:\d+)\s+(\S+)(.*)$"
+    )
+    for line in data.splitlines():
+        m = line_re.match(line.rstrip())
+        if not m:
+            continue
+        selected = bool(m.group(1))
+        line_num = int(m.group(2))
+        call_id = m.group(3).strip()
+        duration = m.group(4).strip()
+        raw_state = m.group(5).strip()
+        rest = m.group(6).strip()
+        hold = "(on hold)" in rest.lower() or "hold" in raw_state.lower()
+        peer = re.sub(r"\(on hold\)", "", rest, flags=re.IGNORECASE).strip()
+        peer_short = peer.replace("sip:", "").replace("sips:", "").split("@", 1)[0].split(";", 1)[0] or peer
+        upper = raw_state.upper()
+        if "ESTABLISHED" in upper:
+            state = "established"
+        elif "RINGING" in upper:
+            state = "ringing"
+        elif "INCOMING" in upper:
+            state = "incoming"
+        elif "CLOSED" in upper:
+            state = "closed"
+        else:
+            state = "connecting"
+        calls.append({
+            "line": line_num,
+            "id": call_id,
+            "duration": duration,
+            "state": state,
+            "raw_state": raw_state,
+            "hold": hold,
+            "selected": selected,
+            "peer": peer,
+            "peer_short": peer_short,
+        })
+    calls_count = sum(map(int, counts)) if counts else len(calls)
+    selected_call = next((c for c in calls if c["selected"]), calls[0] if calls else None)
+    active_peer = selected_call["peer"] if selected_call and selected_call["peer"] else None
+    return {
+        "calls_verified": verified and (sum(map(int, counts)) == len(calls) if counts else False),
+        "calls_count": calls_count,
+        "calls": calls,
+        "active_call": active_peer,
+        "selected_call": selected_call,
+        "connected": bool(selected_call and selected_call["state"] == "established"),
+        "ringing": any(c["state"] == "ringing" for c in calls),
+    }
 
 
 def load_sip_config():
@@ -65,6 +175,13 @@ def save_call_state(state):
             json.dump(state, f, indent=2)
     except Exception:
         pass
+
+
+def update_call_state(**updates):
+    state = load_call_state()
+    state.update(updates)
+    save_call_state(state)
+    return state
 
 
 def encode_netstring(payload: str) -> bytes:
@@ -166,6 +283,8 @@ def get_dialer_plugin_id() -> str:
 
 def get_status():
     config = load_sip_config()
+    pbx_codes = load_pbx_codes(config)
+    dnd_enabled = bool(config.get("dnd", False))
     running = is_service_running()
     client = BaresipClient()
 
@@ -175,6 +294,8 @@ def get_status():
     last_ts = call_state.get("timestamp", 0)
     # Display recent call event for up to 30 seconds
     recent_event = last_msg if (time.time() - last_ts < 30) else ""
+    mwi_new = int(call_state.get("mwi_new") or 0)
+    mwi_old = int(call_state.get("mwi_old") or 0)
 
     if not running:
         return {
@@ -185,7 +306,21 @@ def get_status():
             "server": config.get("server", ""),
             "username": config.get("username", ""),
             "calls_count": 0,
+            "calls_verified": False,
+            "calls": [],
             "active_call": None,
+            "selected_call": None,
+            "connected": False,
+            "ringing": False,
+            "muted": False,
+            "recording": False,
+            "hold": False,
+            "att_transfer_active": False,
+            "conference_active": False,
+            "dnd": dnd_enabled,
+            "mwi_new": mwi_new,
+            "mwi_old": mwi_old,
+            "pbx_codes": pbx_codes,
             "call_phase": "offline",
             "last_message": "Service offline",
             "is_error": True,
@@ -200,25 +335,29 @@ def get_status():
 
     # Query listcalls
     calls_resp = client.send_command("listcalls")
-    calls_data = calls_resp.get("data", "")
-    calls_count = 0
-    state = "idle"
-    active_peer = None
+    parsed = parse_active_calls(calls_resp.get("data", ""), ok=bool(calls_resp.get("ok")))
+    calls_count = parsed["calls_count"]
+    state = "in_call" if calls_count > 0 else "idle"
 
-    if "Active calls (" in calls_data:
-        try:
-            count_str = calls_data.split("Active calls (")[1].split(")")[0]
-            calls_count = int(count_str)
-        except Exception:
-            calls_count = 0
+    if calls_count == 0 and parsed["calls_verified"]:
+        muted = False
+        recording = False
+        att_transfer_active = False
+        conference_active = False
+        if any(call_state.get(k) for k in ("muted", "recording", "att_transfer_active", "conference_active")):
+            update_call_state(
+                muted=False,
+                recording=False,
+                att_transfer_active=False,
+                conference_active=False,
+            )
+    else:
+        muted = bool(call_state.get("muted", False))
+        recording = bool(call_state.get("recording", False))
+        att_transfer_active = bool(call_state.get("att_transfer_active", False)) and calls_count >= 2
+        conference_active = bool(call_state.get("conference_active", False)) and calls_count >= 2
 
-    if calls_count > 0:
-        state = "in_call"
-        for line in calls_data.splitlines():
-            line = line.strip()
-            if "sip:" in line:
-                active_peer = line
-
+    selected_call = parsed["selected_call"]
     return {
         "service_active": True,
         "registered": registered,
@@ -226,8 +365,22 @@ def get_status():
         "extension": config.get("extension", ""),
         "server": config.get("server", ""),
         "username": config.get("username", ""),
+        "calls_verified": parsed["calls_verified"],
         "calls_count": calls_count,
-        "active_call": active_peer,
+        "calls": parsed["calls"],
+        "active_call": parsed["active_call"],
+        "selected_call": selected_call,
+        "connected": parsed["connected"],
+        "ringing": parsed["ringing"],
+        "muted": muted,
+        "recording": recording,
+        "hold": bool(selected_call["hold"]) if selected_call else False,
+        "att_transfer_active": att_transfer_active,
+        "conference_active": conference_active,
+        "dnd": dnd_enabled,
+        "mwi_new": mwi_new,
+        "mwi_old": mwi_old,
+        "pbx_codes": pbx_codes,
         "call_phase": last_phase if calls_count > 0 else ("ended" if recent_event else "idle"),
         "last_message": recent_event,
         "is_error": bool(call_state.get("error")) if recent_event else False,
@@ -327,25 +480,13 @@ def cmd_boost_mic(args):
 
 def cmd_dial(args):
     dest = args.number.strip()
-    if not dest:
-        print("Error: number required to dial", file=sys.stderr)
-        return 1
-
     config = load_sip_config()
     server = config.get("server", "")
-
-    # Sanitize dialed number: strip unescaped whitespace, hyphens, dots, parentheses
-    if "@" not in dest:
-        clean_number = re.sub(r'[\s\(\)\-\.]', '', dest)
-        if not server:
-            print("Error: No SIP server configured. Please configure ~/.config/omarchy/sip.json", file=sys.stderr)
-            return 1
-        uri = f"sip:{clean_number}@{server}"
-    elif not dest.startswith("sip:"):
-        clean_dest = dest.replace(" ", "")
-        uri = f"sip:{clean_dest}"
-    else:
-        uri = dest.replace(" ", "")
+    try:
+        uri = build_sip_uri(dest, server)
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
 
     save_call_state({
         "phase": "dialing",
@@ -376,20 +517,39 @@ def cmd_dial(args):
 
 def cmd_hangup(args):
     client = BaresipClient()
-    res = client.send_command("hangup")
-    save_call_state({
-        "phase": "ended",
-        "dest": "",
-        "message": "Call terminated",
-        "timestamp": int(time.time()),
-        "error": None
-    })
+    requested = getattr(args, "target", None) if args is not None else None
+    calls_resp = client.send_command("listcalls")
+    parsed = parse_active_calls(calls_resp.get("data") or "", ok=bool(calls_resp.get("ok")))
+    target = None
+    if requested:
+        req = str(requested).strip()
+        for c in parsed["calls"]:
+            if c["id"] == req or str(c["line"]) == req:
+                target = c["id"]
+                break
+        if target is None:
+            print(f"Call not found: {req}", file=sys.stderr)
+            return 1
+    elif parsed["selected_call"]:
+        target = parsed["selected_call"]["id"]
+    res = client.send_command("hangup", target) if target else client.send_command("hangup")
     if res.get("ok"):
+        if len(parsed["calls"]) <= 1:
+            update_call_state(
+                phase="ended",
+                dest="",
+                message="Call terminated",
+                timestamp=int(time.time()),
+                error=None,
+                muted=False,
+                recording=False,
+                att_transfer_active=False,
+                conference_active=False,
+            )
         print("Call terminated")
         return 0
-    else:
-        print(f"Failed to hangup: {res.get('data') or res.get('error')}", file=sys.stderr)
-        return 1
+    print(f"Failed to hangup: {res.get('data') or res.get('error')}", file=sys.stderr)
+    return 1
 
 
 def cmd_answer(args):
@@ -419,6 +579,358 @@ def cmd_dtmf(args):
     if not res.get("ok"):
         res = client.send_command("in_band_dtmf_send", digit)
     print(f"Sent DTMF {digit}: {res.get('ok')}")
+    return 0
+
+
+def _send_pbx_feature_code(code: str, client=None):
+    """Best-effort silent dial of a PBX feature code (e.g. *78/*79) when idle."""
+    cleaned = (code or "").strip()
+    if not cleaned:
+        return False
+    cfg = load_sip_config()
+    server = cfg.get("server", "")
+    if not server:
+        return False
+    cli = client or BaresipClient()
+    calls_resp = cli.send_command("listcalls")
+    parsed = parse_active_calls(calls_resp.get("data", ""), ok=bool(calls_resp.get("ok")))
+    if not parsed["calls_verified"] or parsed["calls_count"] > 0:
+        return False
+    try:
+        uri = build_sip_uri(cleaned, server)
+    except ValueError:
+        return False
+    res = cli.send_command("dial", uri)
+    return bool(res.get("ok"))
+
+
+def _select_call(client, target=None):
+    calls_resp = client.send_command("listcalls")
+    parsed = parse_active_calls(calls_resp.get("data", ""), ok=bool(calls_resp.get("ok")))
+    if not parsed["calls"]:
+        return None, parsed
+    if target is None or str(target).strip() == "":
+        return parsed["selected_call"], parsed
+    req = str(target).strip()
+    for c in parsed["calls"]:
+        if c["id"] == req or str(c["line"]) == req:
+            if not c["selected"]:
+                client.send_command("line", str(c["line"]))
+            return c, parsed
+    return None, parsed
+
+
+def cmd_dnd(args):
+    cfg = load_sip_config()
+    current = bool(cfg.get("dnd", False))
+    mode = (getattr(args, "mode", "toggle") or "toggle").lower()
+    if mode == "on":
+        enabled = True
+    elif mode == "off":
+        enabled = False
+    else:
+        enabled = not current
+
+    cfg["dnd"] = enabled
+    save_sip_config(cfg)
+
+    client = BaresipClient()
+    if is_service_running():
+        client.send_command("dnd", "yes" if enabled else "no")
+        codes = load_pbx_codes(cfg)
+        feature_code = codes["dnd_on"] if enabled else codes["dnd_off"]
+        if feature_code:
+            _send_pbx_feature_code(feature_code, client=client)
+
+    update_call_state(
+        phase="dnd",
+        dest="",
+        message="Do Not Disturb enabled" if enabled else "Do Not Disturb disabled",
+        timestamp=int(time.time()),
+        error=None,
+    )
+    print(json.dumps({"ok": True, "dnd": enabled}))
+    return 0
+
+
+def cmd_mute(args):
+    client = BaresipClient()
+    call_state = load_call_state()
+    current = bool(call_state.get("muted", False))
+    mode = (getattr(args, "mode", "toggle") or "toggle").lower()
+    res = client.send_command("mute")
+    if not res.get("ok"):
+        print(json.dumps({"ok": False, "error": res.get("data") or res.get("error") or "Mute failed"}))
+        return 1
+    data = (res.get("data") or "").lower()
+    if "un-muted" in data or "unmuted" in data:
+        muted = False
+    elif "muted" in data:
+        muted = True
+    elif mode == "on":
+        muted = True
+    elif mode == "off":
+        muted = False
+    else:
+        muted = not current
+    # If caller explicitly asked for on/off and baresip toggled to the opposite, toggle once more.
+    if mode == "on" and not muted:
+        res2 = client.send_command("mute")
+        if res2.get("ok"):
+            muted = True
+    elif mode == "off" and muted:
+        res2 = client.send_command("mute")
+        if res2.get("ok"):
+            muted = False
+    update_call_state(muted=muted)
+    print(json.dumps({"ok": True, "muted": muted}))
+    return 0
+
+
+def cmd_hold(args):
+    client = BaresipClient()
+    target = getattr(args, "target", None)
+    call, parsed = _select_call(client, target)
+    if call is None:
+        print(json.dumps({"ok": False, "error": "No active call"}))
+        return 1
+    mode = (getattr(args, "mode", "toggle") or "toggle").lower()
+    if mode == "on":
+        cmd = "hold"
+        new_hold = True
+    elif mode == "off":
+        cmd = "resume"
+        new_hold = False
+    else:
+        cmd = "resume" if call["hold"] else "hold"
+        new_hold = not call["hold"]
+    res = client.send_command(cmd)
+    if not res.get("ok"):
+        print(json.dumps({"ok": False, "error": res.get("data") or res.get("error") or f"{cmd} failed"}))
+        return 1
+    update_call_state(
+        phase="hold" if new_hold else "established",
+        message="Call on hold" if new_hold else "Call resumed",
+        timestamp=int(time.time()),
+        error=None,
+    )
+    print(json.dumps({"ok": True, "hold": new_hold, "line": call["line"], "id": call["id"]}))
+    return 0
+
+
+def cmd_swap(args):
+    client = BaresipClient()
+    calls_resp = client.send_command("listcalls")
+    parsed = parse_active_calls(calls_resp.get("data", ""), ok=bool(calls_resp.get("ok")))
+    calls = parsed["calls"]
+    if not calls:
+        print(json.dumps({"ok": False, "error": "No active calls"}))
+        return 1
+    target = getattr(args, "target", None)
+    chosen = None
+    if target is not None and str(target).strip() != "":
+        req = str(target).strip()
+        chosen = next((c for c in calls if c["id"] == req or str(c["line"]) == req), None)
+        if chosen is None:
+            print(json.dumps({"ok": False, "error": f"Call not found: {req}"}))
+            return 1
+    else:
+        idx = next((i for i, c in enumerate(calls) if c["selected"]), -1)
+        chosen = calls[(idx + 1) % len(calls)]
+    res = client.send_command("line", str(chosen["line"]))
+    if not res.get("ok"):
+        print(json.dumps({"ok": False, "error": res.get("data") or res.get("error") or "Swap failed"}))
+        return 1
+    print(json.dumps({"ok": True, "line": chosen["line"], "id": chosen["id"]}))
+    return 0
+
+
+def cmd_transfer(args):
+    cfg = load_sip_config()
+    try:
+        uri = build_sip_uri(args.number, cfg.get("server", ""))
+    except ValueError as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}))
+        return 1
+    client = BaresipClient()
+    res = client.send_command("transfer", uri)
+    if not res.get("ok"):
+        err = res.get("data") or res.get("error") or "Transfer failed"
+        update_call_state(phase="error", message=f"Transfer failed: {err}", timestamp=int(time.time()), error=err)
+        print(json.dumps({"ok": False, "error": err}))
+        return 1
+    update_call_state(phase="transfer", message=f"Transferred to {args.number}", timestamp=int(time.time()), error=None)
+    print(json.dumps({"ok": True, "target": uri}))
+    return 0
+
+
+def cmd_att_transfer(args):
+    cfg = load_sip_config()
+    try:
+        uri = build_sip_uri(args.number, cfg.get("server", ""))
+    except ValueError as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}))
+        return 1
+    client = BaresipClient()
+    res = client.send_command("atransferstart", uri)
+    if not res.get("ok"):
+        err = res.get("data") or res.get("error") or "Attended transfer failed"
+        update_call_state(phase="error", message=f"Attended transfer failed: {err}", timestamp=int(time.time()), error=err)
+        print(json.dumps({"ok": False, "error": err}))
+        return 1
+    update_call_state(
+        phase="att_transfer",
+        message=f"Consulting {args.number}...",
+        timestamp=int(time.time()),
+        error=None,
+        att_transfer_active=True,
+    )
+    print(json.dumps({"ok": True, "target": uri}))
+    return 0
+
+
+def cmd_complete_transfer(args):
+    client = BaresipClient()
+    res = client.send_command("atransferexec")
+    if not res.get("ok"):
+        err = res.get("data") or res.get("error") or "Could not complete attended transfer"
+        print(json.dumps({"ok": False, "error": err}))
+        return 1
+    update_call_state(
+        phase="transfer",
+        message="Attended transfer completed",
+        timestamp=int(time.time()),
+        error=None,
+        att_transfer_active=False,
+    )
+    print(json.dumps({"ok": True}))
+    return 0
+
+
+def cmd_abort_transfer(args):
+    client = BaresipClient()
+    res = client.send_command("atransferabort")
+    if not res.get("ok"):
+        err = res.get("data") or res.get("error") or "Could not abort attended transfer"
+        print(json.dumps({"ok": False, "error": err}))
+        return 1
+    update_call_state(
+        phase="established",
+        message="Attended transfer cancelled",
+        timestamp=int(time.time()),
+        error=None,
+        att_transfer_active=False,
+    )
+    print(json.dumps({"ok": True}))
+    return 0
+
+
+def cmd_conference(args):
+    client = BaresipClient()
+    res = client.send_command("conference")
+    if not res.get("ok"):
+        err = res.get("data") or res.get("error") or "Could not start conference"
+        update_call_state(phase="error", message=err, timestamp=int(time.time()), error=err)
+        print(json.dumps({"ok": False, "error": err}))
+        return 1
+    update_call_state(
+        phase="conference",
+        message="Conference started",
+        timestamp=int(time.time()),
+        error=None,
+        conference_active=True,
+    )
+    print(json.dumps({"ok": True}))
+    return 0
+
+
+def cmd_record(args):
+    cfg = load_sip_config()
+    code = load_pbx_codes(cfg)["record"]
+    if not code:
+        print(json.dumps({"ok": False, "error": "Recording feature code is not configured"}))
+        return 1
+    client = BaresipClient()
+    for ch in code:
+        res = client.send_command("sndcode", ch)
+        if not res.get("ok"):
+            client.send_command("in_band_dtmf_send", ch)
+    call_state = load_call_state()
+    recording = not bool(call_state.get("recording", False))
+    update_call_state(
+        recording=recording,
+        message="Recording requested" if recording else "Recording toggle sent",
+        timestamp=int(time.time()),
+        error=None,
+    )
+    print(json.dumps({"ok": True, "recording": recording, "code": code}))
+    return 0
+
+
+def cmd_park(args):
+    cfg = load_sip_config()
+    code = load_pbx_codes(cfg)["park"]
+    if not code:
+        print(json.dumps({"ok": False, "error": "Park feature code is not configured"}))
+        return 1
+    try:
+        uri = build_sip_uri(code, cfg.get("server", ""))
+    except ValueError as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}))
+        return 1
+    client = BaresipClient()
+    res = client.send_command("transfer", uri)
+    if not res.get("ok"):
+        err = res.get("data") or res.get("error") or "Park failed"
+        update_call_state(phase="error", message=f"Park failed: {err}", timestamp=int(time.time()), error=err)
+        print(json.dumps({"ok": False, "error": err}))
+        return 1
+    update_call_state(phase="park", message=f"Call parked ({code})", timestamp=int(time.time()), error=None)
+    print(json.dumps({"ok": True, "code": code}))
+    return 0
+
+
+def cmd_pickup(args):
+    cfg = load_sip_config()
+    code = load_pbx_codes(cfg)["pickup"]
+    ext = (getattr(args, "extension", "") or "").strip()
+    if not code and not ext:
+        print(json.dumps({"ok": False, "error": "Pickup feature code is not configured"}))
+        return 1
+    dest = f"{code}{ext}"
+    return cmd_dial(argparse.Namespace(number=dest))
+
+
+def cmd_voicemail(args):
+    cfg = load_sip_config()
+    code = load_pbx_codes(cfg)["voicemail"]
+    if not code:
+        print(json.dumps({"ok": False, "error": "Voicemail feature code is not configured"}))
+        return 1
+    return cmd_dial(argparse.Namespace(number=code))
+
+
+def cmd_pbx_codes(args):
+    cfg = load_sip_config()
+    codes = load_pbx_codes(cfg)
+    print(json.dumps({"ok": True, "codes": codes, "defaults": dict(DEFAULT_PBX_CODES)}))
+    return 0
+
+
+def cmd_set_pbx_codes(args):
+    cfg = load_sip_config()
+    codes = load_pbx_codes(cfg)
+    try:
+        for key in PBX_CODE_KEYS:
+            val = getattr(args, key, None)
+            if val is not None:
+                codes[key] = validate_pbx_code(val)
+    except ValueError as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}))
+        return 1
+    cfg["pbx_codes"] = codes
+    save_sip_config(cfg)
+    print(json.dumps({"ok": True, "codes": codes}))
     return 0
 
 
@@ -488,7 +1000,12 @@ def cmd_monitor(args):
         try:
             with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
                 s.connect((DEFAULT_HOST, DEFAULT_PORT))
-                print("Connected to baresip event stream.")
+                print("Connected to baresip event stream.", flush=True)
+                try:
+                    dnd_on = bool(load_sip_config().get("dnd", False))
+                    s.sendall(encode_netstring(json.dumps({"command": "dnd", "params": "yes" if dnd_on else "no"})))
+                except Exception:
+                    pass
                 buffer = b""
                 while True:
                     chunk = s.recv(4096)
@@ -500,20 +1017,38 @@ def cmd_monitor(args):
                         try:
                             ev = json.loads(m)
                             if ev.get("event") is True:
-                                event_type = ev.get("type")
+                                event_type = ev.get("type") or ""
                                 peer = ev.get("peeruri", "Unknown")
                                 param = ev.get("param", "")
 
                                 if event_type == "CALL_INCOMING":
+                                    if bool(load_sip_config().get("dnd", False)):
+                                        call_id = ev.get("id")
+                                        reject_cmd = {"command": "hangup"}
+                                        if call_id:
+                                            reject_cmd["params"] = str(call_id)
+                                        try:
+                                            s.sendall(encode_netstring(json.dumps(reject_cmd)))
+                                        except Exception:
+                                            pass
+                                        caller = peer.replace("sip:", "").split("@")[0]
+                                        update_call_state(
+                                            phase="dnd_rejected",
+                                            dest=caller,
+                                            message=f"Rejected {caller} (DND)",
+                                            timestamp=int(time.time()),
+                                            error=None,
+                                        )
+                                        continue
                                     caller = peer.replace("sip:", "").split("@")[0]
-                                    save_call_state({
-                                        "phase": "incoming",
-                                        "dest": caller,
-                                        "message": f"Incoming call from {caller}",
-                                        "timestamp": int(time.time()),
-                                        "error": None
-                                    })
-                                    subprocess.run([
+                                    update_call_state(
+                                        phase="incoming",
+                                        dest=caller,
+                                        message=f"Incoming call from {caller}",
+                                        timestamp=int(time.time()),
+                                        error=None,
+                                    )
+                                    subprocess.Popen([
                                         "omarchy-notification-send",
                                         "--app-name", "Omarchy Phone",
                                         "-g", "󰏲",
@@ -521,45 +1056,63 @@ def cmd_monitor(args):
                                         "Incoming Call",
                                         f"Incoming call from {caller}",
                                         "--exec", "omarchy-dialer", "answer"
-                                    ], check=False)
+                                    ])
+
+                                elif "MWI" in event_type.upper():
+                                    mwi_text = str(param or ev.get("message") or "")
+                                    new_m = re.search(r"(\d+)\s*/\s*(\d+)", mwi_text)
+                                    if new_m:
+                                        update_call_state(mwi_new=int(new_m.group(1)), mwi_old=int(new_m.group(2)))
+                                    elif "new" in ev:
+                                        try:
+                                            update_call_state(
+                                                mwi_new=int(ev.get("new") or 0),
+                                                mwi_old=int(ev.get("old") or 0),
+                                            )
+                                        except (TypeError, ValueError):
+                                            pass
 
                                 elif event_type in ["CALL_PROGRESS"]:
-                                    save_call_state({
-                                        "phase": "progress",
-                                        "dest": peer,
-                                        "message": "Connecting...",
-                                        "timestamp": int(time.time()),
-                                        "error": None
-                                    })
+                                    update_call_state(
+                                        phase="progress",
+                                        dest=peer,
+                                        message="Connecting...",
+                                        timestamp=int(time.time()),
+                                        error=None,
+                                    )
 
                                 elif event_type in ["CALL_RINGING"]:
-                                    save_call_state({
-                                        "phase": "ringing",
-                                        "dest": peer,
-                                        "message": "Ringing...",
-                                        "timestamp": int(time.time()),
-                                        "error": None
-                                    })
+                                    update_call_state(
+                                        phase="ringing",
+                                        dest=peer,
+                                        message="Ringing...",
+                                        timestamp=int(time.time()),
+                                        error=None,
+                                    )
 
                                 elif event_type in ["CALL_ESTABLISHED"]:
-                                    save_call_state({
-                                        "phase": "established",
-                                        "dest": peer,
-                                        "message": "Call connected",
-                                        "timestamp": int(time.time()),
-                                        "error": None
-                                    })
+                                    update_call_state(
+                                        phase="established",
+                                        dest=peer,
+                                        message="Call connected",
+                                        timestamp=int(time.time()),
+                                        error=None,
+                                    )
 
                                 elif event_type in ["CALL_CLOSED"]:
                                     reason = param or "Call terminated"
                                     is_err = any(w in reason.lower() for w in ["required", "failed", "busy", "rejected", "40", "50", "timeout"])
-                                    save_call_state({
-                                        "phase": "closed",
-                                        "dest": peer,
-                                        "message": reason,
-                                        "timestamp": int(time.time()),
-                                        "error": reason if is_err else None
-                                    })
+                                    update_call_state(
+                                        phase="closed",
+                                        dest=peer,
+                                        message=reason,
+                                        timestamp=int(time.time()),
+                                        error=reason if is_err else None,
+                                        muted=False,
+                                        recording=False,
+                                        att_transfer_active=False,
+                                        conference_active=False,
+                                    )
                         except Exception:
                             pass
         except Exception:
@@ -594,7 +1147,8 @@ def main():
     p_dial.add_argument("number", help="Phone number or extension to call")
 
     # Hangup
-    subparsers.add_parser("hangup", aliases=["end"], help="Hang up active call")
+    p_hangup = subparsers.add_parser("hangup", aliases=["end"], help="Hang up active call")
+    p_hangup.add_argument("target", nargs="?", default=None, help="Optional line number or call ID")
 
     # Answer
     subparsers.add_parser("answer", aliases=["accept"], help="Answer incoming call")
@@ -602,6 +1156,57 @@ def main():
     # DTMF
     p_dtmf = subparsers.add_parser("dtmf", help="Send DTMF digit during call")
     p_dtmf.add_argument("digit", help="Digit (0-9, *, #)")
+
+    # DND
+    p_dnd = subparsers.add_parser("dnd", help="Toggle or set Do Not Disturb")
+    p_dnd.add_argument("mode", nargs="?", choices=["on", "off", "toggle"], default="toggle")
+
+    # Mute
+    p_mute = subparsers.add_parser("mute", help="Toggle or set microphone mute")
+    p_mute.add_argument("mode", nargs="?", choices=["on", "off", "toggle"], default="toggle")
+
+    # Hold / Resume
+    p_hold = subparsers.add_parser("hold", help="Toggle or set hold on active call")
+    p_hold.add_argument("mode", nargs="?", choices=["on", "off", "toggle"], default="toggle")
+    p_hold.add_argument("--target", default=None, help="Optional line number or call ID")
+
+    # Swap / Select call line
+    p_swap = subparsers.add_parser("swap", help="Select or cycle active call line")
+    p_swap.add_argument("target", nargs="?", default=None, help="Optional line number or call ID")
+
+    # Transfer
+    p_xfer = subparsers.add_parser("transfer", help="Blind transfer active call")
+    p_xfer.add_argument("number", help="Destination number or extension")
+
+    # Attended transfer
+    p_axfer = subparsers.add_parser("att-transfer", help="Start attended transfer")
+    p_axfer.add_argument("number", help="Consultation destination")
+    subparsers.add_parser("complete-transfer", help="Complete active attended transfer")
+    subparsers.add_parser("abort-transfer", help="Abort active attended transfer")
+
+    # Conference
+    subparsers.add_parser("conference", help="Start local conference across active calls")
+
+    # Record
+    subparsers.add_parser("record", help="Send PBX recording DTMF toggle code")
+
+    # Park & Pickup
+    subparsers.add_parser("park", help="Blind transfer active call to park code")
+    p_pickup = subparsers.add_parser("pickup", help="Dial call pickup code (with optional extension)")
+    p_pickup.add_argument("extension", nargs="?", default="", help="Optional extension to pick up")
+
+    # Voicemail
+    subparsers.add_parser("voicemail", help="Dial configured voicemail code")
+
+    # PBX codes
+    subparsers.add_parser("pbx-codes", help="Get configured PBX feature codes")
+    p_pbx = subparsers.add_parser("set-pbx-codes", help="Update PBX feature codes")
+    p_pbx.add_argument("--dnd-on", dest="dnd_on", default=None)
+    p_pbx.add_argument("--dnd-off", dest="dnd_off", default=None)
+    p_pbx.add_argument("--record", dest="record", default=None)
+    p_pbx.add_argument("--park", dest="park", default=None)
+    p_pbx.add_argument("--pickup", dest="pickup", default=None)
+    p_pbx.add_argument("--voicemail", dest="voicemail", default=None)
 
     # Toggle
     subparsers.add_parser("toggle", help="Toggle dialer panel in Omarchy top bar")
@@ -641,6 +1246,36 @@ def main():
         return cmd_answer(args)
     elif args.command in ["dtmf"]:
         return cmd_dtmf(args)
+    elif args.command == "dnd":
+        return cmd_dnd(args)
+    elif args.command == "mute":
+        return cmd_mute(args)
+    elif args.command == "hold":
+        return cmd_hold(args)
+    elif args.command == "swap":
+        return cmd_swap(args)
+    elif args.command == "transfer":
+        return cmd_transfer(args)
+    elif args.command == "att-transfer":
+        return cmd_att_transfer(args)
+    elif args.command == "complete-transfer":
+        return cmd_complete_transfer(args)
+    elif args.command == "abort-transfer":
+        return cmd_abort_transfer(args)
+    elif args.command == "conference":
+        return cmd_conference(args)
+    elif args.command == "record":
+        return cmd_record(args)
+    elif args.command == "park":
+        return cmd_park(args)
+    elif args.command == "pickup":
+        return cmd_pickup(args)
+    elif args.command == "voicemail":
+        return cmd_voicemail(args)
+    elif args.command == "pbx-codes":
+        return cmd_pbx_codes(args)
+    elif args.command == "set-pbx-codes":
+        return cmd_set_pbx_codes(args)
     elif args.command in ["toggle"]:
         return cmd_toggle(args)
     elif args.command in ["recents"]:
