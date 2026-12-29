@@ -26,12 +26,30 @@ Panel {
   property int callSeconds: 0
   property bool connectedAudioCall: false
   property bool ringing: false
-  readonly property string callLabel: connectedAudioCall ? "Connected" : (ringing ? "Ringing" : "Connecting")
+  readonly property string callLabel: onHold ? "On Hold" : (connectedAudioCall ? "Connected" : (ringing ? "Ringing" : "Connecting"))
   property var recentList: []
+  property var activeCalls: []
+  property bool muted: false
+  property bool onHold: false
+  property bool recording: false
+  property bool attTransferActive: false
+  property bool conferenceActive: false
+  property bool dndEnabled: false
+  property int mwiNew: 0
+  property int mwiOld: 0
+  property string transferMode: ""
+  property string pbxDndOn: "*78"
+  property string pbxDndOff: "*79"
+  property string pbxRecord: "*2"
+  property string pbxPark: "*5900"
+  property string pbxPickup: "**"
+  property string pbxVoicemail: "*97"
+  property string pbxMessage: ""
 
   // Drawer states
   property bool showAudioSettings: false
   property bool showCodecSettings: false
+  property bool showPbxSettings: false
   property bool showLogs: false
   property bool showSpeedDial: false
   property string logOutput: "Loading logs..."
@@ -330,9 +348,129 @@ Panel {
   property string currentOutput: ""
 
   readonly property bool isInCall: callState === "in_call" || callState === "calling"
-  readonly property string tooltipStatus: registered 
-    ? ("Phone (Ext " + (extension ? extension : "SIP") + " • Connected)") 
-    : "Phone (Offline)"
+  readonly property string tooltipStatus: {
+    var base = registered
+      ? ("Phone (Ext " + (extension ? extension : "SIP") + " • Connected)")
+      : "Phone (Offline)"
+    if (dndEnabled) base += " • DND"
+    if (mwiNew > 0) base += " • " + mwiNew + " VM"
+    return base
+  }
+
+  function runPbxAction(args) {
+    if (pbxActionProcess.running) return
+    pbxActionProcess.command = [root.dialerBin].concat(args)
+    pbxActionProcess.running = true
+  }
+
+  function toggleDnd() {
+    root.dndEnabled = !root.dndEnabled
+    runPbxAction(["dnd", root.dndEnabled ? "on" : "off"])
+  }
+
+  function toggleMute() {
+    runPbxAction(["mute", "toggle"])
+  }
+
+  function toggleHold(target) {
+    var cmd = ["hold", "toggle"]
+    if (target) cmd.push("--target", String(target))
+    runPbxAction(cmd)
+  }
+
+  function swapCall(target) {
+    var cmd = ["swap"]
+    if (target) cmd.push(String(target))
+    runPbxAction(cmd)
+  }
+
+  function startTransferMode(mode) {
+    root.transferMode = (root.transferMode === mode) ? "" : mode
+    if (root.transferMode !== "" && !root.showSpeedDial) {
+      root.showSpeedDial = true
+      root.loadSpeedDial(false)
+    }
+  }
+
+  function submitTransfer(target) {
+    var dest = (target || root.dialNumber).trim()
+    if (!dest) return
+    var action = root.transferMode === "attended" ? "att-transfer" : "transfer"
+    root.transferMode = ""
+    root.dialNumber = ""
+    runPbxAction([action, dest])
+  }
+
+  function completeTransfer() {
+    runPbxAction(["complete-transfer"])
+  }
+
+  function abortTransfer() {
+    runPbxAction(["abort-transfer"])
+  }
+
+  function startConference() {
+    runPbxAction(["conference"])
+  }
+
+  function toggleRecord() {
+    runPbxAction(["record"])
+  }
+
+  function parkCall() {
+    runPbxAction(["park"])
+  }
+
+  function pickupCall() {
+    var ext = root.dialNumber.trim()
+    if (ext) {
+      root.dialNumber = ""
+      runPbxAction(["pickup", ext])
+    } else {
+      runPbxAction(["pickup"])
+    }
+  }
+
+  function dialVoicemail() {
+    runPbxAction(["voicemail"])
+  }
+
+  function hangupCall(target) {
+    if (target) {
+      runPbxAction(["hangup", String(target)])
+    } else {
+      root.hangup()
+    }
+  }
+
+  function loadPbxCodes() {
+    if (!pbxCodesProcess.running) {
+      pbxCodesProcess.running = true
+    }
+  }
+
+  function savePbxCodes() {
+    if (pbxSaveProcess.running) return
+    pbxMessage = ""
+    pbxSaveProcess.command = [
+      root.dialerBin, "set-pbx-codes",
+      "--dnd-on", root.pbxDndOn,
+      "--dnd-off", root.pbxDndOff,
+      "--record", root.pbxRecord,
+      "--park", root.pbxPark,
+      "--pickup", root.pbxPickup,
+      "--voicemail", root.pbxVoicemail
+    ]
+    pbxSaveProcess.running = true
+  }
+
+  function handleSpeedDialClick(number) {
+    if (root.isInCall && root.transferMode !== "") {
+      root.submitTransfer(number)
+    } else {
+      root.dial(number)
+    }
+  }
 
   function open() {
     root.controller.show()
@@ -347,7 +485,9 @@ Panel {
     root.controller.hide()
     root.showAudioSettings = false
     root.showCodecSettings = false
+    root.showPbxSettings = false
     root.showLogs = false
+    root.transferMode = ""
   }
 
   function toggle() {
@@ -639,6 +779,18 @@ Panel {
           root.server = data.server || ""
           root.lastMessage = data.last_message || ""
           root.isError = data.is_error === true
+          root.activeCalls = Array.isArray(data.calls) ? data.calls : []
+          root.muted = data.muted === true
+          root.onHold = data.hold === true
+          root.recording = data.recording === true
+          root.attTransferActive = data.att_transfer_active === true
+          root.conferenceActive = data.conference_active === true
+          root.dndEnabled = data.dnd === true
+          root.mwiNew = typeof data.mwi_new === "number" ? data.mwi_new : 0
+          root.mwiOld = typeof data.mwi_old === "number" ? data.mwi_old : 0
+          if (data.calls_count === 0) {
+            root.transferMode = ""
+          }
           if (data.active_call) {
             root.activeCall = data.active_call
           }
@@ -737,6 +889,55 @@ Panel {
     }
   }
 
+  Process {
+    id: pbxActionProcess
+    running: false
+    onExited: function() {
+      root.refreshStatus()
+    }
+  }
+
+  Process {
+    id: pbxCodesProcess
+    running: false
+    command: [root.dialerBin, "pbx-codes"]
+    stdout: StdioCollector {
+      id: pbxCodesOut
+      waitForEnd: true
+      onStreamFinished: function() {
+        try {
+          var data = JSON.parse(pbxCodesOut.text)
+          if (data.ok && data.codes) {
+            root.pbxDndOn = data.codes.dnd_on || ""
+            root.pbxDndOff = data.codes.dnd_off || ""
+            root.pbxRecord = data.codes.record || ""
+            root.pbxPark = data.codes.park || ""
+            root.pbxPickup = data.codes.pickup || ""
+            root.pbxVoicemail = data.codes.voicemail || ""
+          }
+        } catch (e) {}
+      }
+    }
+  }
+
+  Process {
+    id: pbxSaveProcess
+    running: false
+    stdout: StdioCollector {
+      id: pbxSaveOut
+      waitForEnd: true
+      onStreamFinished: function() {
+        try {
+          var data = JSON.parse(pbxSaveOut.text)
+          root.pbxMessage = data.ok ? "PBX codes saved." : (data.error || "Could not save PBX codes.")
+        } catch (e) {
+          root.pbxMessage = "Could not save PBX codes."
+        }
+        root.refreshStatus()
+      }
+    }
+  }
+
   // Logs worker process
   Process {
     id: logsProcess
@@ -759,7 +960,7 @@ Panel {
     bar: root.bar
     open: root.opened
     contentWidth: (root.showSpeedDial && !root.showAudioSettings && !root.showLogs) ? Style.space(660) : Style.space(500)
-    contentHeight: Style.space(520)
+    contentHeight: root.isInCall ? Style.space(620) : Style.space(560)
 
     ColumnLayout {
       anchors.fill: parent
@@ -902,7 +1103,7 @@ Panel {
       ColumnLayout {
         Layout.fillWidth: true
         Layout.fillHeight: true
-        visible: root.showAudioSettings && !root.showCodecSettings
+        visible: root.showAudioSettings && !root.showCodecSettings && !root.showPbxSettings
         spacing: Style.space(8)
 
         RowLayout {
@@ -915,6 +1116,15 @@ Panel {
             font.pixelSize: Style.font.body
             font.bold: true
             color: ShellTheme.Color.foreground
+          }
+          Button {
+            text: "PBX Codes"
+            fontSize: Style.font.caption
+            onClicked: {
+              root.showPbxSettings = true
+              root.pbxMessage = ""
+              root.loadPbxCodes()
+            }
           }
           Button {
             text: "Codec Priority"
@@ -1147,6 +1357,141 @@ Panel {
       }
 
       // ----------------------------------------------------
+      // VIEW A2: PBX CODES SETTINGS DRAWER
+      // ----------------------------------------------------
+      ColumnLayout {
+        Layout.fillWidth: true
+        Layout.fillHeight: true
+        visible: root.showAudioSettings && root.showPbxSettings
+        spacing: Style.space(6)
+
+        Text {
+          textFormat: Text.PlainText
+          text: "PBX Feature Codes"
+          font.family: Style.font.family
+          font.pixelSize: Style.font.body
+          font.bold: true
+          color: ShellTheme.Color.foreground
+        }
+
+        Text {
+          Layout.fillWidth: true
+          textFormat: Text.PlainText
+          text: "FusionPBX defaults shown. Leave any field blank to disable that code."
+          wrapMode: Text.Wrap
+          font.family: Style.font.family
+          font.pixelSize: Style.font.caption
+          color: Qt.darker(ShellTheme.Color.foreground, 1.5)
+        }
+
+        GridLayout {
+          Layout.fillWidth: true
+          columns: 2
+          rowSpacing: Style.space(6)
+          columnSpacing: Style.space(8)
+
+          Text { text: "DND On"; font.family: Style.font.family; font.pixelSize: Style.font.caption; color: ShellTheme.Color.foreground }
+          Rectangle {
+            Layout.fillWidth: true; height: Style.space(28); radius: Style.cornerRadius
+            color: "transparent"; border.width: 1; border.color: ShellTheme.Color.popups.border
+            TextInput {
+              anchors.fill: parent; anchors.margins: Style.space(4)
+              text: root.pbxDndOn; font.family: Style.font.family; font.pixelSize: Style.font.caption
+              color: ShellTheme.Color.foreground; selectByMouse: true; clip: true
+              onTextChanged: root.pbxDndOn = text
+            }
+          }
+
+          Text { text: "DND Off"; font.family: Style.font.family; font.pixelSize: Style.font.caption; color: ShellTheme.Color.foreground }
+          Rectangle {
+            Layout.fillWidth: true; height: Style.space(28); radius: Style.cornerRadius
+            color: "transparent"; border.width: 1; border.color: ShellTheme.Color.popups.border
+            TextInput {
+              anchors.fill: parent; anchors.margins: Style.space(4)
+              text: root.pbxDndOff; font.family: Style.font.family; font.pixelSize: Style.font.caption
+              color: ShellTheme.Color.foreground; selectByMouse: true; clip: true
+              onTextChanged: root.pbxDndOff = text
+            }
+          }
+
+          Text { text: "Record DTMF"; font.family: Style.font.family; font.pixelSize: Style.font.caption; color: ShellTheme.Color.foreground }
+          Rectangle {
+            Layout.fillWidth: true; height: Style.space(28); radius: Style.cornerRadius
+            color: "transparent"; border.width: 1; border.color: ShellTheme.Color.popups.border
+            TextInput {
+              anchors.fill: parent; anchors.margins: Style.space(4)
+              text: root.pbxRecord; font.family: Style.font.family; font.pixelSize: Style.font.caption
+              color: ShellTheme.Color.foreground; selectByMouse: true; clip: true
+              onTextChanged: root.pbxRecord = text
+            }
+          }
+
+          Text { text: "Park Code"; font.family: Style.font.family; font.pixelSize: Style.font.caption; color: ShellTheme.Color.foreground }
+          Rectangle {
+            Layout.fillWidth: true; height: Style.space(28); radius: Style.cornerRadius
+            color: "transparent"; border.width: 1; border.color: ShellTheme.Color.popups.border
+            TextInput {
+              anchors.fill: parent; anchors.margins: Style.space(4)
+              text: root.pbxPark; font.family: Style.font.family; font.pixelSize: Style.font.caption
+              color: ShellTheme.Color.foreground; selectByMouse: true; clip: true
+              onTextChanged: root.pbxPark = text
+            }
+          }
+
+          Text { text: "Pickup Prefix"; font.family: Style.font.family; font.pixelSize: Style.font.caption; color: ShellTheme.Color.foreground }
+          Rectangle {
+            Layout.fillWidth: true; height: Style.space(28); radius: Style.cornerRadius
+            color: "transparent"; border.width: 1; border.color: ShellTheme.Color.popups.border
+            TextInput {
+              anchors.fill: parent; anchors.margins: Style.space(4)
+              text: root.pbxPickup; font.family: Style.font.family; font.pixelSize: Style.font.caption
+              color: ShellTheme.Color.foreground; selectByMouse: true; clip: true
+              onTextChanged: root.pbxPickup = text
+            }
+          }
+
+          Text { text: "Voicemail"; font.family: Style.font.family; font.pixelSize: Style.font.caption; color: ShellTheme.Color.foreground }
+          Rectangle {
+            Layout.fillWidth: true; height: Style.space(28); radius: Style.cornerRadius
+            color: "transparent"; border.width: 1; border.color: ShellTheme.Color.popups.border
+            TextInput {
+              anchors.fill: parent; anchors.margins: Style.space(4)
+              text: root.pbxVoicemail; font.family: Style.font.family; font.pixelSize: Style.font.caption
+              color: ShellTheme.Color.foreground; selectByMouse: true; clip: true
+              onTextChanged: root.pbxVoicemail = text
+            }
+          }
+        }
+
+        Text {
+          Layout.fillWidth: true
+          visible: root.pbxMessage !== ""
+          textFormat: Text.PlainText
+          text: root.pbxMessage
+          font.family: Style.font.family
+          font.pixelSize: Style.font.caption
+          color: ShellTheme.Color.foreground
+        }
+
+        Item { Layout.fillHeight: true }
+
+        Button {
+          Layout.fillWidth: true
+          text: pbxSaveProcess.running ? "Saving…" : "Save PBX Codes"
+          fontSize: Style.font.caption
+          enabled: !pbxSaveProcess.running
+          onClicked: root.savePbxCodes()
+        }
+
+        Button {
+          Layout.fillWidth: true
+          text: "Back to Audio Settings"
+          fontSize: Style.font.body
+          onClicked: root.showPbxSettings = false
+        }
+      }
+
+      // ----------------------------------------------------
       // VIEW B: LOGS DRAWER (When showLogs is true)
       // ----------------------------------------------------
       ColumnLayout {
@@ -1240,9 +1585,9 @@ Panel {
           Layout.preferredHeight: Style.space(36)
           visible: root.isInCall
           radius: Style.cornerRadius
-          color: Qt.rgba(0.14, 0.77, 0.37, 0.15)
+          color: root.onHold ? Qt.rgba(0.96, 0.62, 0.04, 0.16) : Qt.rgba(0.14, 0.77, 0.37, 0.15)
           border.width: 1
-          border.color: "#22c55e"
+          border.color: root.onHold ? "#f59e0b" : "#22c55e"
 
           RowLayout {
             anchors.fill: parent
@@ -1252,12 +1597,29 @@ Panel {
             Text {
 
               textFormat: Text.PlainText
-              text: root.callLabel + " · " + (root.activeCall || root.dialNumber)
+              text: root.callLabel + (root.conferenceActive ? " (Conf)" : "") + " · " + (root.activeCall || root.dialNumber)
               font.family: Style.font.family
               font.pixelSize: Style.font.body
               color: ShellTheme.Color.foreground
               Layout.fillWidth: true
               elide: Text.ElideRight
+            }
+
+            Rectangle {
+              visible: root.recording
+              width: recBadgeText.implicitWidth + Style.space(8)
+              height: Style.space(18)
+              radius: Style.space(4)
+              color: "#dc2626"
+              Text {
+                id: recBadgeText
+                anchors.centerIn: parent
+                text: "REC"
+                font.family: Style.font.family
+                font.pixelSize: Style.space(9)
+                font.bold: true
+                color: "white"
+              }
             }
 
             Text {
@@ -1267,7 +1629,259 @@ Panel {
               font.family: Style.font.family
               font.pixelSize: Style.font.body
               font.bold: true
-              color: "#22c55e"
+              color: root.onHold ? "#f59e0b" : "#22c55e"
+            }
+          }
+        }
+
+        // Multi-call List (when 2+ calls are active)
+        ColumnLayout {
+          Layout.fillWidth: true
+          visible: root.activeCalls.length > 1
+          spacing: Style.space(4)
+
+          Repeater {
+            model: root.activeCalls
+
+            Rectangle {
+              Layout.fillWidth: true
+              height: Style.space(30)
+              radius: Style.cornerRadius
+              color: modelData.selected
+                ? Style.hoverFillFor(ShellTheme.Color.foreground, ShellTheme.Color.accent)
+                : "transparent"
+              border.width: 1
+              border.color: modelData.selected ? ShellTheme.Color.accent : ShellTheme.Color.popups.border
+
+              RowLayout {
+                anchors.fill: parent
+                anchors.leftMargin: Style.space(6)
+                anchors.rightMargin: Style.space(6)
+                spacing: Style.space(4)
+
+                Text {
+                  Layout.fillWidth: true
+                  textFormat: Text.PlainText
+                  text: "L" + modelData.line + " · " + (modelData.peer_short || modelData.peer)
+                  font.family: Style.font.family
+                  font.pixelSize: Style.font.caption
+                  font.bold: modelData.selected
+                  color: ShellTheme.Color.foreground
+                  elide: Text.ElideRight
+                }
+
+                Text {
+                  textFormat: Text.PlainText
+                  text: modelData.hold ? "Held" : (modelData.state === "established" ? "Live" : "Ringing")
+                  font.family: Style.font.family
+                  font.pixelSize: Style.space(9)
+                  color: modelData.hold ? "#f59e0b" : (modelData.state === "established" ? "#22c55e" : "#3b82f6")
+                }
+
+                Button {
+                  text: modelData.selected ? "Active" : "Swap"
+                  fontSize: Style.space(9)
+                  enabled: !modelData.selected
+                  onClicked: root.swapCall(modelData.line)
+                }
+
+                Button {
+                  text: "End"
+                  fontSize: Style.space(9)
+                  onClicked: root.hangupCall(modelData.id)
+                }
+              }
+            }
+          }
+        }
+
+        // Attended Transfer Active Bar
+        Rectangle {
+          Layout.fillWidth: true
+          Layout.preferredHeight: Style.space(34)
+          visible: root.attTransferActive
+          radius: Style.cornerRadius
+          color: Qt.rgba(0.23, 0.51, 0.96, 0.16)
+          border.width: 1
+          border.color: "#3b82f6"
+
+          RowLayout {
+            anchors.fill: parent
+            anchors.leftMargin: Style.space(8)
+            anchors.rightMargin: Style.space(8)
+            spacing: Style.space(6)
+
+            Text {
+              Layout.fillWidth: true
+              textFormat: Text.PlainText
+              text: "Attended transfer ready"
+              font.family: Style.font.family
+              font.pixelSize: Style.font.caption
+              color: ShellTheme.Color.foreground
+              elide: Text.ElideRight
+            }
+
+            Button {
+              text: "Complete Xfer"
+              fontSize: Style.space(9)
+              onClicked: root.completeTransfer()
+            }
+
+            Button {
+              text: "Cancel"
+              fontSize: Style.space(9)
+              onClicked: root.abortTransfer()
+            }
+          }
+        }
+
+        // Transfer Target Prompt Bar
+        Rectangle {
+          Layout.fillWidth: true
+          Layout.preferredHeight: Style.space(34)
+          visible: root.isInCall && root.transferMode !== ""
+          radius: Style.cornerRadius
+          color: Qt.rgba(0.23, 0.51, 0.96, 0.15)
+          border.width: 1
+          border.color: "#3b82f6"
+
+          RowLayout {
+            anchors.fill: parent
+            anchors.leftMargin: Style.space(8)
+            anchors.rightMargin: Style.space(8)
+            spacing: Style.space(6)
+
+            Text {
+              Layout.fillWidth: true
+              textFormat: Text.PlainText
+              text: (root.transferMode === "attended" ? "Attended Xfer:" : "Transfer to:") + " type or click Speed Dial"
+              font.family: Style.font.family
+              font.pixelSize: Style.space(10)
+              color: ShellTheme.Color.foreground
+              elide: Text.ElideRight
+            }
+
+            Button {
+              text: root.transferMode === "attended" ? "Dial" : "Send"
+              fontSize: Style.space(9)
+              enabled: root.dialNumber.trim() !== ""
+              onClicked: root.submitTransfer(root.dialNumber)
+            }
+
+            Button {
+              text: "Cancel"
+              fontSize: Style.space(9)
+              onClicked: root.transferMode = ""
+            }
+          }
+        }
+
+        // Idle PBX Quick Strip (DND / Voicemail / Pickup)
+        RowLayout {
+          Layout.fillWidth: true
+          visible: !root.isInCall
+          spacing: Style.space(6)
+
+          Button {
+            Layout.fillWidth: true
+            text: root.dndEnabled ? "DND: On" : "DND"
+            selected: root.dndEnabled
+            tooltipText: root.dndEnabled ? "Disable Do Not Disturb" : "Enable Do Not Disturb"
+            fontSize: Style.font.caption
+            onClicked: root.toggleDnd()
+          }
+
+          Button {
+            Layout.fillWidth: true
+            text: root.mwiNew > 0 ? ("VM (" + root.mwiNew + ")") : "Voicemail"
+            selected: root.mwiNew > 0
+            tooltipText: root.mwiNew > 0 ? (root.mwiNew + " new voicemail(s) • Click to dial") : "Dial Voicemail"
+            fontSize: Style.font.caption
+            onClicked: root.dialVoicemail()
+          }
+
+          Button {
+            Layout.fillWidth: true
+            text: "Pickup"
+            tooltipText: "Dial pickup code (optionally type extension first)"
+            fontSize: Style.font.caption
+            onClicked: root.pickupCall()
+          }
+        }
+
+        // In-Call PBX Action Grid (2 rows)
+        ColumnLayout {
+          Layout.fillWidth: true
+          visible: root.isInCall
+          spacing: Style.space(4)
+
+          RowLayout {
+            Layout.fillWidth: true
+            spacing: Style.space(4)
+
+            Button {
+              Layout.fillWidth: true
+              text: root.muted ? "Muted" : "Mute"
+              selected: root.muted
+              fontSize: Style.font.caption
+              onClicked: root.toggleMute()
+            }
+
+            Button {
+              Layout.fillWidth: true
+              text: root.onHold ? "Resume" : "Hold"
+              selected: root.onHold
+              fontSize: Style.font.caption
+              onClicked: root.toggleHold("")
+            }
+
+            Button {
+              Layout.fillWidth: true
+              text: root.recording ? "REC" : "Record"
+              selected: root.recording
+              tooltipText: "Send PBX recording DTMF toggle"
+              fontSize: Style.font.caption
+              onClicked: root.toggleRecord()
+            }
+
+            Button {
+              Layout.fillWidth: true
+              text: "Park"
+              tooltipText: "Blind transfer call to park code"
+              fontSize: Style.font.caption
+              onClicked: root.parkCall()
+            }
+          }
+
+          RowLayout {
+            Layout.fillWidth: true
+            spacing: Style.space(4)
+
+            Button {
+              Layout.fillWidth: true
+              text: "Transfer"
+              selected: root.transferMode === "blind"
+              fontSize: Style.font.caption
+              onClicked: root.startTransferMode("blind")
+            }
+
+            Button {
+              Layout.fillWidth: true
+              text: "Att. Xfer"
+              selected: root.transferMode === "attended"
+              tooltipText: "Start attended transfer"
+              fontSize: Style.font.caption
+              onClicked: root.startTransferMode("attended")
+            }
+
+            Button {
+              Layout.fillWidth: true
+              text: root.conferenceActive ? "Conf: On" : "Conference"
+              selected: root.conferenceActive
+              enabled: root.activeCalls.length >= 2 || root.conferenceActive
+              tooltipText: "Merge active calls into local conference"
+              fontSize: Style.font.caption
+              onClicked: root.startConference()
             }
           }
         }
@@ -1979,9 +2593,9 @@ Panel {
                     Layout.minimumWidth: 0
                     implicitHeight: sdInfoCol.implicitHeight
                     activeFocusOnTab: true
-                    Keys.onReturnPressed: root.dial(sdRow.number)
-                    Keys.onEnterPressed: root.dial(sdRow.number)
-                    Keys.onSpacePressed: root.dial(sdRow.number)
+                    Keys.onReturnPressed: root.handleSpeedDialClick(sdRow.number)
+                    Keys.onEnterPressed: root.handleSpeedDialClick(sdRow.number)
+                    Keys.onSpacePressed: root.handleSpeedDialClick(sdRow.number)
 
                     ColumnLayout {
                       id: sdInfoCol
@@ -2040,7 +2654,7 @@ Panel {
                       anchors.fill: parent
                       hoverEnabled: true
                       cursorShape: Qt.PointingHandCursor
-                      onClicked: root.dial(sdRow.number)
+                      onClicked: root.handleSpeedDialClick(sdRow.number)
                     }
                   }
 

@@ -64,9 +64,9 @@ BarWidget {
     tooltipText: panelLoader.item ? panelLoader.item.tooltipStatus : "Phone / Dialer"
 
     // State colors
-    active: panelLoader.item ? panelLoader.item.isInCall : false
+    active: panelLoader.item ? (panelLoader.item.isInCall || panelLoader.item.dndEnabled) : false
     useActiveColor: true
-    activeColor: "#22c55e"
+    activeColor: (panelLoader.item && panelLoader.item.isInCall) ? "#22c55e" : "#f59e0b"
 
     onPressed: function(b) {
       if (!root.bar) return

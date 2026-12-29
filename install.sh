@@ -228,11 +228,15 @@ install -Dm644 "$SCRIPT_DIR/sounds/desk-chirp.wav" "$HOME/.local/share/omarchy-d
 install -Dm644 "$SCRIPT_DIR/sounds/soft-bell.wav" "$HOME/.local/share/omarchy-dialer/soft-bell.wav"
 install -m 755 "$SCRIPT_DIR/bin/omarchy-dialer" "$HOME/.local/bin/omarchy-dialer"
 
-configure_blf_module() {
-    local cfg="$1"
-    if [[ -f "$BARESIP_MODULE_DIR/omarchy_blf.so" ]]; then
-        if ! grep -Eq '^[[:space:]]*module_app[[:space:]]+omarchy_blf\.so([[:space:]]|$)' "$cfg"; then
-            printf '\n# Managed by Omarchy SIP Dialer (optional BLF)\nmodule_app omarchy_blf.so\n' >> "$cfg"
+configure_optional_module() {
+    local cfg="$1" mod="$2" directive="${3:-module}" comment="${4:-}"
+    if [[ -f "$BARESIP_MODULE_DIR/$mod" ]]; then
+        if ! grep -Eq "^[[:space:]]*${directive}[[:space:]]+${mod//./\\.}([[:space:]]|$)" "$cfg"; then
+            if [[ -n "$comment" ]]; then
+                printf '\n# %s\n%s %s\n' "$comment" "$directive" "$mod" >> "$cfg"
+            else
+                printf '%s %s\n' "$directive" "$mod" >> "$cfg"
+            fi
         fi
     fi
 }
@@ -244,12 +248,14 @@ if $UPGRADE; then
         sed -i -E '/^[[:space:]]*ring_aufile[[:space:]]/d' "$cfg"
         printf '\nring_aufile none\n' >> "$cfg"
     fi
-    configure_blf_module "$cfg"
+    configure_optional_module "$cfg" "mixminus.so" "module" "Managed by Omarchy SIP Dialer (conference)"
+    configure_optional_module "$cfg" "mwi.so" "module" "Managed by Omarchy SIP Dialer (voicemail MWI)"
+    configure_optional_module "$cfg" "omarchy_blf.so" "module_app" "Managed by Omarchy SIP Dialer (optional BLF)"
 else
     echo "[-] Configuring the Baresip engine in ~/.baresip/..."
     mkdir -p "$HOME/.baresip"
     install -m 644 "$SCRIPT_DIR/config/baresip.config.template" "$HOME/.baresip/config"
-    configure_blf_module "$HOME/.baresip/config"
+    configure_optional_module "$HOME/.baresip/config" "omarchy_blf.so" "module_app" "Managed by Omarchy SIP Dialer (optional BLF)"
     STUN_PARAMS=""
     if [[ -n "$STUN_SERVER" ]]; then
         STUN_PARAMS=";medianat=stun;stunserver=\"stun:$STUN_SERVER\""

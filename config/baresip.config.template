@@ -53,5 +53,9 @@ ctrl_tcp_listen		127.0.0.1:4444
 # Audio Driver
 module			pulse.so
 
+# PBX / Conference / Voicemail Modules
+module			mixminus.so
+module			mwi.so
+
 # Codecs
 module			in_band_dtmf.so
