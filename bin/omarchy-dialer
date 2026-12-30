@@ -1766,6 +1766,39 @@ def speed_dial_delete(entry_id, expected_revision, store_path=None, snapshot_pat
     return resp
 
 
+def speed_dial_move(entry_id, direction, expected_revision, store_path=None, snapshot_path=None):
+    if not isinstance(entry_id, str) or not entry_id.strip():
+        raise ValueError("Entry id is required")
+    if direction not in ("up", "down"):
+        raise ValueError("Direction must be 'up' or 'down'")
+    scope, scope_key = current_account_scope()
+
+    with speed_dial_lock(store_path):
+        store = load_speed_dial_store(store_path)
+        bucket = _get_or_init_bucket(store, scope, scope_key)
+        if bucket["revision"] != expected_revision:
+            raise ValueError("Speed dial entries changed; reload and try again")
+        entries = list(bucket["entries"])
+        idx = next((i for i, e in enumerate(entries) if e["id"] == entry_id), None)
+        if idx is None:
+            raise ValueError("Speed dial entry not found")
+        target = idx - 1 if direction == "up" else idx + 1
+        if 0 <= target < len(entries):
+            entries[idx], entries[target] = entries[target], entries[idx]
+            bucket = {
+                "scope": dict(scope),
+                "revision": bucket["revision"] + 1,
+                "domain": bucket["domain"],
+                "entries": entries,
+            }
+            store["accounts"][scope_key] = bucket
+            save_speed_dial_store(store, store_path)
+
+    resp = _format_speed_dial_response(bucket, scope, snapshot_path=snapshot_path)
+    resp["ok"] = True
+    return resp
+
+
 def speed_dial_set_domain(domain, expected_revision, store_path=None, snapshot_path=None):
     scope, scope_key = current_account_scope()
     clean_domain = validate_speed_dial_domain(domain)
@@ -1811,6 +1844,12 @@ def cmd_speed_dial(args):
         elif args.sd_command == "delete":
             result = speed_dial_delete(
                 entry_id=args.id,
+                expected_revision=args.expected_revision,
+            )
+        elif args.sd_command == "move":
+            result = speed_dial_move(
+                entry_id=args.id,
+                direction=args.direction,
                 expected_revision=args.expected_revision,
             )
         elif args.sd_command == "set-domain":
@@ -2231,6 +2270,13 @@ def main():
     p_sd_del.add_argument("--id", required=True, help="Entry ID to delete")
     p_sd_del.add_argument("--expected-revision", type=int, required=True,
                           help="Expected speed dial revision")
+
+    p_sd_move = sd_sub.add_parser("move", help="Move a speed dial entry up or down")
+    p_sd_move.add_argument("--id", required=True, help="Entry ID to move")
+    p_sd_move.add_argument("--direction", choices=("up", "down"), required=True,
+                           help="Direction to move the entry")
+    p_sd_move.add_argument("--expected-revision", type=int, required=True,
+                           help="Expected speed dial revision")
 
     p_sd_dom = sd_sub.add_parser("set-domain", help="Set or clear the BLF tenant domain")
     p_sd_dom.add_argument("--domain", required=True, help="Tenant domain (empty to clear)")

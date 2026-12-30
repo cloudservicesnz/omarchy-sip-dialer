@@ -72,7 +72,7 @@ Panel {
   readonly property bool speedDialVisible: root.opened && root.showSpeedDial && !root.showAudioSettings && !root.showLogs
   readonly property real panelAvailableWidth: panel.fittedContentWidth(panel.contentWidth)
   readonly property bool speedDialSideBySide: root.showSpeedDial && !root.showAudioSettings && !root.showLogs && root.panelAvailableWidth >= Style.space(620)
-  readonly property bool speedDialBusy: speedDialSaveProcess.running || speedDialDeleteProcess.running || speedDialDomainProcess.running
+  readonly property bool speedDialBusy: speedDialSaveProcess.running || speedDialDeleteProcess.running || speedDialMoveProcess.running || speedDialDomainProcess.running
 
   ListModel {
     id: speedDialModel
@@ -249,6 +249,21 @@ Panel {
       "--expected-revision=" + String(root.speedDialRevision)
     ]
     speedDialDeleteProcess.running = true
+  }
+
+  function moveSpeedDialEntry(entryId, direction) {
+    if (root.speedDialBusy || !entryId) return
+    if (direction !== "up" && direction !== "down") return
+    root.speedDialError = ""
+    root.speedDialMutationSeq += 1
+    speedDialMoveProcess.movedEntryId = entryId
+    speedDialMoveProcess.command = [
+      root.dialerBin, "speed-dial", "move",
+      "--id=" + entryId,
+      "--direction=" + direction,
+      "--expected-revision=" + String(root.speedDialRevision)
+    ]
+    speedDialMoveProcess.running = true
   }
 
   function saveSpeedDialDomain() {
@@ -724,6 +739,40 @@ Panel {
         }
       } catch (e) {
         root.speedDialError = "Could not delete speed dial entry."
+      }
+    }
+  }
+
+  Process {
+    id: speedDialMoveProcess
+    property string movedEntryId: ""
+    running: false
+    stdout: StdioCollector {
+      id: speedDialMoveOut
+      waitForEnd: true
+    }
+    onExited: function(code) {
+      try {
+        var data = JSON.parse(speedDialMoveOut.text)
+        if (code === 0 && data.ok === true) {
+          root.speedDialMutationSeq += 1
+          root.applySpeedDialPayload(data, true)
+          if (root.speedDialQuery === "" && speedDialMoveProcess.movedEntryId !== "") {
+            for (var i = 0; i < speedDialModel.count; ++i) {
+              if (speedDialModel.get(i).entryId === speedDialMoveProcess.movedEntryId) {
+                root.speedDialPage = Math.floor(i / root.speedDialPageSize)
+                break
+              }
+            }
+          }
+          root.loadSpeedDial(false)
+        } else {
+          root.speedDialError = data.error || "Could not reorder speed dial entry."
+        }
+      } catch (e) {
+        root.speedDialError = "Could not reorder speed dial entry."
+      } finally {
+        speedDialMoveProcess.movedEntryId = ""
       }
     }
   }
@@ -2656,6 +2705,22 @@ Panel {
                       cursorShape: Qt.PointingHandCursor
                       onClicked: root.handleSpeedDialClick(sdRow.number)
                     }
+                  }
+
+                  Button {
+                    text: "▲"
+                    tooltipText: "Move entry up"
+                    fontSize: Style.space(10)
+                    enabled: !root.speedDialBusy && root.speedDialQuery === "" && sdRow.index > 0
+                    onClicked: root.moveSpeedDialEntry(sdRow.entryId, "up")
+                  }
+
+                  Button {
+                    text: "▼"
+                    tooltipText: "Move entry down"
+                    fontSize: Style.space(10)
+                    enabled: !root.speedDialBusy && root.speedDialQuery === "" && sdRow.index < speedDialModel.count - 1
+                    onClicked: root.moveSpeedDialEntry(sdRow.entryId, "down")
                   }
 
                   Button {

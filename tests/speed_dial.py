@@ -126,6 +126,54 @@ class SpeedDialCLI(unittest.TestCase):
         self.assertEqual(res["revision"], 4)
         self.assertEqual([e["id"] for e in res["entries"]], [first_id])
 
+    def test_move_reorders_entries_with_bounds_and_revision_guard(self):
+        _, r1 = self.run_cli("save", "--name", "Alpha", "--number", "101", "--expected-revision", "0", check=True)
+        _, r2 = self.run_cli("save", "--name", "Beta", "--number", "102", "--expected-revision", "1", check=True)
+        _, r3 = self.run_cli("save", "--name", "Gamma", "--number", "103", "--expected-revision", "2", check=True)
+        id_a, id_b, id_c = r1["entry"]["id"], r2["entry"]["id"], r3["entry"]["id"]
+
+        # Boundary moves are no-ops and do not bump revision.
+        code, res = self.run_cli("move", "--id", id_a, "--direction", "up", "--expected-revision", "3")
+        self.assertEqual(code, 0)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["revision"], 3)
+        self.assertEqual([e["id"] for e in res["entries"]], [id_a, id_b, id_c])
+
+        code, res = self.run_cli("move", "--id", id_c, "--direction", "down", "--expected-revision", "3")
+        self.assertEqual(code, 0)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["revision"], 3)
+        self.assertEqual([e["id"] for e in res["entries"]], [id_a, id_b, id_c])
+
+        # Move down swaps adjacent entries and bumps revision.
+        code, res = self.run_cli("move", "--id", id_a, "--direction", "down", "--expected-revision", "3")
+        self.assertEqual(code, 0)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["revision"], 4)
+        self.assertEqual([e["id"] for e in res["entries"]], [id_b, id_a, id_c])
+
+        # Move up swaps back up and persists across list calls.
+        code, res = self.run_cli("move", "--id", id_c, "--direction", "up", "--expected-revision", "4")
+        self.assertEqual(code, 0)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["revision"], 5)
+        self.assertEqual([e["id"] for e in res["entries"]], [id_b, id_c, id_a])
+        code, listed = self.run_cli("list")
+        self.assertEqual(code, 0)
+        self.assertEqual([e["id"] for e in listed["entries"]], [id_b, id_c, id_a])
+
+        # Stale revision and unknown ID fail without mutating the store.
+        before = self.store_path.read_bytes()
+        code, err = self.run_cli("move", "--id", id_a, "--direction", "up", "--expected-revision", "4")
+        self.assertEqual(code, 1)
+        self.assertFalse(err["ok"])
+        self.assertEqual(self.store_path.read_bytes(), before)
+
+        code, err = self.run_cli("move", "--id", "missing", "--direction", "up", "--expected-revision", "5")
+        self.assertEqual(code, 1)
+        self.assertFalse(err["ok"])
+        self.assertEqual(self.store_path.read_bytes(), before)
+
     def test_validation_and_watch_constraints(self):
         # Empty/overlong/control chars rejected.
         for name, number in (
@@ -212,6 +260,7 @@ class SpeedDialCLI(unittest.TestCase):
             ("list",),
             ("save", "--name", "Desk", "--number", "101", "--expected-revision", "0"),
             ("delete", "--id", "abc", "--expected-revision", "0"),
+            ("move", "--id", "abc", "--direction", "up", "--expected-revision", "0"),
             ("set-domain", "--domain", "tenant.example.invalid", "--expected-revision", "0"),
         ):
             code, err = self.run_cli(*cmd)
