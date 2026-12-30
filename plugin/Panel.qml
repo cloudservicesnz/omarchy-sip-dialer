@@ -1075,7 +1075,7 @@ Panel {
           id: speedDialButton
           focusable: true
           iconText: "󰓎"
-          text: "Speed Dial"
+          text: ""
           tooltipText: root.showSpeedDial ? "Hide Speed Dial" : "Show Speed Dial"
           selected: root.showSpeedDial && !root.showAudioSettings && !root.showLogs
           fontSize: Style.font.caption
@@ -1116,7 +1116,7 @@ Panel {
           id: settingsButton
           focusable: true
           iconText: ""
-          text: root.showAudioSettings ? "Dialpad" : "Settings"
+          text: ""
           tooltipText: root.showAudioSettings ? "Show Dialpad" : "Audio Settings"
           selected: root.showAudioSettings
           fontSize: Style.font.caption
