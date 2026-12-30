@@ -51,7 +51,9 @@ Panel {
   property bool showCodecSettings: false
   property bool showPbxSettings: false
   property bool showLogs: false
+  property bool showRecents: false
   property bool showSpeedDial: false
+  property bool speedDialPinned: false
   property string logOutput: "Loading logs..."
   property string lastMessage: ""
   property bool isError: false
@@ -69,9 +71,9 @@ Panel {
   property bool speedDialEditWatch: false
   property bool speedDialEditingDomain: false
   property string speedDialDomainDraft: ""
-  readonly property bool speedDialVisible: root.opened && root.showSpeedDial && !root.showAudioSettings && !root.showLogs
+  readonly property bool speedDialVisible: root.opened && root.showSpeedDial && !root.showAudioSettings && !root.showLogs && !root.showRecents
   readonly property real panelAvailableWidth: panel.fittedContentWidth(panel.contentWidth)
-  readonly property bool speedDialSideBySide: root.showSpeedDial && !root.showAudioSettings && !root.showLogs && root.panelAvailableWidth >= Style.space(580)
+  readonly property bool speedDialSideBySide: root.showSpeedDial && root.speedDialPinned && !root.showAudioSettings && !root.showLogs && !root.showRecents && root.panelAvailableWidth >= Style.space(580)
   readonly property bool speedDialBusy: speedDialSaveProcess.running || speedDialDeleteProcess.running || speedDialMoveProcess.running || speedDialDomainProcess.running
 
   ListModel {
@@ -594,6 +596,17 @@ Panel {
     }
   }
 
+  function formatRecentTime(ts) {
+    if (!ts) return ""
+    var nowSec = Math.floor(Date.now() / 1000)
+    var diff = Math.max(0, nowSec - Number(ts))
+    if (diff < 60) return "Just now"
+    if (diff < 3600) return Math.floor(diff / 60) + "m ago"
+    if (diff < 86400) return Math.floor(diff / 3600) + "h ago"
+    var d = new Date(Number(ts) * 1000)
+    return d.toLocaleDateString(Qt.locale(), "MMM d")
+  }
+
   function loadRecents() {
     if (!recentsProcess.running) {
       recentsProcess.running = true
@@ -860,7 +873,7 @@ Panel {
         try {
           var list = JSON.parse(recentsOut.text)
           if (Array.isArray(list)) {
-            root.recentList = list.slice(0, 4)
+            root.recentList = list
           }
         } catch (e) {}
       }
@@ -1008,8 +1021,8 @@ Panel {
     owner: root
     bar: root.bar
     open: root.opened
-    contentWidth: (root.showSpeedDial && !root.showAudioSettings && !root.showLogs) ? Style.space(620) : Style.space(340)
-    contentHeight: root.isInCall ? Style.space(620) : Style.space(560)
+    contentWidth: (root.showSpeedDial && root.speedDialPinned && !root.showAudioSettings && !root.showLogs && !root.showRecents) ? Style.space(620) : Style.space(340)
+    contentHeight: root.isInCall ? Style.space(600) : Style.space(540)
 
     ColumnLayout {
       anchors.fill: parent
@@ -1070,30 +1083,6 @@ Panel {
           }
         }
 
-        // Speed Dial Toggle Button
-        Button {
-          id: speedDialButton
-          focusable: true
-          iconText: "󰓎"
-          text: ""
-          tooltipText: root.showSpeedDial ? "Hide Speed Dial" : "Show Speed Dial"
-          selected: root.showSpeedDial && !root.showAudioSettings && !root.showLogs
-          fontSize: Style.font.caption
-          onClicked: {
-            if (root.showAudioSettings || root.showLogs) {
-              root.showAudioSettings = false
-              root.showCodecSettings = false
-              root.showLogs = false
-              root.showSpeedDial = true
-            } else {
-              root.showSpeedDial = !root.showSpeedDial
-            }
-            if (root.showSpeedDial) {
-              root.loadSpeedDial(true)
-            }
-          }
-        }
-
         // Logs Toggle Button
         Button {
           iconText: "📜"
@@ -1106,6 +1095,7 @@ Panel {
             if (root.showLogs) {
               root.showAudioSettings = false
               root.showCodecSettings = false
+              root.showRecents = false
               root.loadLogs()
             }
           }
@@ -1125,6 +1115,7 @@ Panel {
             root.showCodecSettings = false
             if (root.showAudioSettings) {
               root.showLogs = false
+              root.showRecents = false
               root.loadAudioDevices()
             }
           }
@@ -1139,9 +1130,69 @@ Panel {
           onClicked: {
             root.refreshStatus()
             if (root.showLogs) root.loadLogs()
-            if (root.showCodecSettings) root.loadCodecs()
+            else if (root.showCodecSettings) root.loadCodecs()
             else if (root.showAudioSettings) root.loadAudioDevices()
+            else if (root.showRecents) root.loadRecents()
             else if (root.showSpeedDial) root.loadSpeedDial(true)
+          }
+        }
+      }
+
+      // MicroSIP-style top tab bar
+      RowLayout {
+        Layout.fillWidth: true
+        visible: !root.showAudioSettings && !root.showLogs
+        spacing: Style.space(4)
+
+        Button {
+          Layout.fillWidth: true
+          Layout.preferredWidth: 0
+          Layout.minimumWidth: 0
+          text: "Dialpad"
+          tooltipText: "Show Dialpad"
+          selected: !root.showRecents && (!root.showSpeedDial || root.speedDialSideBySide)
+          fontSize: Style.font.caption
+          onClicked: {
+            root.showRecents = false
+            if (!root.speedDialPinned) {
+              root.showSpeedDial = false
+            }
+          }
+        }
+
+        Button {
+          Layout.fillWidth: true
+          Layout.preferredWidth: 0
+          Layout.minimumWidth: 0
+          text: "Recents"
+          tooltipText: "Show Recent Calls"
+          selected: root.showRecents
+          fontSize: Style.font.caption
+          onClicked: {
+            root.showRecents = true
+            root.showSpeedDial = false
+            root.loadRecents()
+          }
+        }
+
+        Button {
+          Layout.fillWidth: true
+          Layout.preferredWidth: 0
+          Layout.minimumWidth: 0
+          text: "Speed Dial"
+          tooltipText: "Show Speed Dial & BLF"
+          selected: root.showSpeedDial && !root.showRecents
+          fontSize: Style.font.caption
+          onClicked: {
+            root.showRecents = false
+            if (root.speedDialPinned) {
+              root.showSpeedDial = !root.showSpeedDial
+            } else {
+              root.showSpeedDial = true
+            }
+            if (root.showSpeedDial) {
+              root.loadSpeedDial(true)
+            }
           }
         }
       }
@@ -1612,7 +1663,7 @@ Panel {
       }
 
       // ----------------------------------------------------
-      // VIEW C: STANDARD DIALPAD & OPTIONAL SPEED DIAL PANE
+      // VIEW C: STANDARD DIALPAD, RECENTS, OR SPEED DIAL PANE
       // ----------------------------------------------------
       RowLayout {
         Layout.fillWidth: true
@@ -1625,7 +1676,7 @@ Panel {
         Layout.fillHeight: true
         Layout.minimumWidth: 0
         Layout.preferredWidth: root.speedDialSideBySide ? Style.space(290) : -1
-        visible: !root.showSpeedDial || root.speedDialSideBySide
+        visible: !root.showRecents && (!root.showSpeedDial || root.speedDialSideBySide)
         spacing: Style.space(8)
 
         // Active Call Banner (if in call)
@@ -1858,83 +1909,6 @@ Panel {
           }
         }
 
-        // In-Call PBX Action Grid (2 rows)
-        ColumnLayout {
-          Layout.fillWidth: true
-          visible: root.isInCall
-          spacing: Style.space(4)
-
-          RowLayout {
-            Layout.fillWidth: true
-            spacing: Style.space(4)
-
-            Button {
-              Layout.fillWidth: true
-              text: root.muted ? "Muted" : "Mute"
-              selected: root.muted
-              fontSize: Style.font.caption
-              onClicked: root.toggleMute()
-            }
-
-            Button {
-              Layout.fillWidth: true
-              text: root.onHold ? "Resume" : "Hold"
-              selected: root.onHold
-              fontSize: Style.font.caption
-              onClicked: root.toggleHold("")
-            }
-
-            Button {
-              Layout.fillWidth: true
-              text: root.recording ? "REC" : "Record"
-              selected: root.recording
-              tooltipText: "Send PBX recording DTMF toggle"
-              fontSize: Style.font.caption
-              onClicked: root.toggleRecord()
-            }
-
-            Button {
-              Layout.fillWidth: true
-              text: "Park"
-              tooltipText: "Blind transfer call to park code"
-              fontSize: Style.font.caption
-              onClicked: root.parkCall()
-            }
-          }
-
-          RowLayout {
-            Layout.fillWidth: true
-            spacing: Style.space(4)
-
-            Button {
-              Layout.fillWidth: true
-              text: "Transfer"
-              selected: root.transferMode === "blind"
-              fontSize: Style.font.caption
-              onClicked: root.startTransferMode("blind")
-            }
-
-            Button {
-              Layout.fillWidth: true
-              text: "Att. Xfer"
-              selected: root.transferMode === "attended"
-              tooltipText: "Start attended transfer"
-              fontSize: Style.font.caption
-              onClicked: root.startTransferMode("attended")
-            }
-
-            Button {
-              Layout.fillWidth: true
-              text: root.conferenceActive ? "Conf: On" : "Conference"
-              selected: root.conferenceActive
-              enabled: root.activeCalls.length >= 2 || root.conferenceActive
-              tooltipText: "Merge active calls into local conference"
-              fontSize: Style.font.caption
-              onClicked: root.startConference()
-            }
-          }
-        }
-
         // Call State / Error Notice Banner
         Rectangle {
           Layout.fillWidth: true
@@ -2115,6 +2089,83 @@ Panel {
           }
         }
 
+        // In-Call PBX Action Grid (2 rows)
+        ColumnLayout {
+          Layout.fillWidth: true
+          visible: root.isInCall
+          spacing: Style.space(4)
+
+          RowLayout {
+            Layout.fillWidth: true
+            spacing: Style.space(4)
+
+            Button {
+              Layout.fillWidth: true
+              text: root.muted ? "Muted" : "Mute"
+              selected: root.muted
+              fontSize: Style.font.caption
+              onClicked: root.toggleMute()
+            }
+
+            Button {
+              Layout.fillWidth: true
+              text: root.onHold ? "Resume" : "Hold"
+              selected: root.onHold
+              fontSize: Style.font.caption
+              onClicked: root.toggleHold("")
+            }
+
+            Button {
+              Layout.fillWidth: true
+              text: root.recording ? "REC" : "Record"
+              selected: root.recording
+              tooltipText: "Send PBX recording DTMF toggle"
+              fontSize: Style.font.caption
+              onClicked: root.toggleRecord()
+            }
+
+            Button {
+              Layout.fillWidth: true
+              text: "Park"
+              tooltipText: "Blind transfer call to park code"
+              fontSize: Style.font.caption
+              onClicked: root.parkCall()
+            }
+          }
+
+          RowLayout {
+            Layout.fillWidth: true
+            spacing: Style.space(4)
+
+            Button {
+              Layout.fillWidth: true
+              text: "Transfer"
+              selected: root.transferMode === "blind"
+              fontSize: Style.font.caption
+              onClicked: root.startTransferMode("blind")
+            }
+
+            Button {
+              Layout.fillWidth: true
+              text: "Att. Xfer"
+              selected: root.transferMode === "attended"
+              tooltipText: "Start attended transfer"
+              fontSize: Style.font.caption
+              onClicked: root.startTransferMode("attended")
+            }
+
+            Button {
+              Layout.fillWidth: true
+              text: root.conferenceActive ? "Conf: On" : "Conference"
+              selected: root.conferenceActive
+              enabled: root.activeCalls.length >= 2 || root.conferenceActive
+              tooltipText: "Merge active calls into local conference"
+              fontSize: Style.font.caption
+              onClicked: root.startConference()
+            }
+          }
+        }
+
         // Call / End Action Button
         RowLayout {
           Layout.fillWidth: true
@@ -2203,56 +2254,103 @@ Panel {
           }
         }
 
-        // Recent Calls strip
-        ColumnLayout {
+        Item {
+          Layout.fillHeight: true
+        }
+
+      }
+
+      // Dedicated vertical Recents tab view
+      ColumnLayout {
+        id: recentsPane
+        visible: root.showRecents
+        Layout.fillWidth: true
+        Layout.fillHeight: true
+        Layout.minimumWidth: 0
+        spacing: Style.space(6)
+
+        Text {
           Layout.fillWidth: true
-          visible: !root.isInCall && root.recentList.length > 0
-          spacing: Style.space(4)
+          visible: root.recentList.length === 0
+          wrapMode: Text.WordWrap
+          textFormat: Text.PlainText
+          text: "No recent calls yet."
+          font.family: Style.font.family
+          font.pixelSize: Style.font.caption
+          color: Qt.darker(ShellTheme.Color.foreground, 1.6)
+        }
 
-          Text {
+        Flickable {
+          id: recentsFlick
+          Layout.fillWidth: true
+          Layout.fillHeight: true
+          clip: true
+          contentWidth: width
+          contentHeight: recentsCol.implicitHeight + Style.space(2)
 
-            textFormat: Text.PlainText
-            text: "Recent Calls"
-            font.family: Style.font.family
-            font.pixelSize: Style.font.caption
-            font.bold: true
-            color: Qt.darker(ShellTheme.Color.foreground, 1.5)
-          }
-
-          RowLayout {
-            Layout.fillWidth: true
+          ColumnLayout {
+            id: recentsCol
+            width: recentsFlick.width
             spacing: Style.space(4)
 
             Repeater {
               model: root.recentList
 
               delegate: Rectangle {
+                required property var modelData
                 Layout.fillWidth: true
-                Layout.preferredHeight: Style.space(26)
+                implicitHeight: recRowLayout.implicitHeight + Style.space(10)
                 radius: Style.cornerRadius
-                color: recMouse.containsMouse ? Style.hoverFillFor(ShellTheme.Color.foreground, ShellTheme.Color.accent) : "transparent"
+                color: recRowMouse.pressed
+                  ? Style.pressedFillFor(ShellTheme.Color.foreground, ShellTheme.Color.accent)
+                  : (recRowMouse.containsMouse
+                      ? Style.hoverFillFor(ShellTheme.Color.foreground, ShellTheme.Color.accent)
+                      : "transparent")
                 border.width: 1
                 border.color: ShellTheme.Color.popups.border
 
-                Text {
+                RowLayout {
+                  id: recRowLayout
+                  anchors.fill: parent
+                  anchors.margins: Style.space(6)
+                  spacing: Style.space(8)
 
-                  textFormat: Text.PlainText
-                  anchors.centerIn: parent
-                  text: modelData.number
-                  font.family: Style.font.family
-                  font.pixelSize: Style.font.caption
-                  color: ShellTheme.Color.foreground
-                  elide: Text.ElideRight
+                  Text {
+                    textFormat: Text.PlainText
+                    text: "↗"
+                    font.family: Style.font.family
+                    font.pixelSize: Style.font.body
+                    color: ShellTheme.Color.accent
+                  }
+
+                  Text {
+                    Layout.fillWidth: true
+                    textFormat: Text.PlainText
+                    text: modelData.number
+                    font.family: Style.font.family
+                    font.pixelSize: Style.font.caption
+                    font.bold: true
+                    color: ShellTheme.Color.foreground
+                    elide: Text.ElideRight
+                  }
+
+                  Text {
+                    textFormat: Text.PlainText
+                    text: root.formatRecentTime(modelData.timestamp)
+                    font.family: Style.font.family
+                    font.pixelSize: Style.space(10)
+                    color: Qt.darker(ShellTheme.Color.foreground, 1.6)
+                  }
                 }
 
                 MouseArea {
-                  id: recMouse
+                  id: recRowMouse
                   anchors.fill: parent
                   hoverEnabled: true
                   cursorShape: Qt.PointingHandCursor
                   onClicked: {
                     root.dialNumber = modelData.number
-                    root.dial(modelData.number)
+                    root.handleSpeedDialClick(modelData.number)
                   }
                 }
               }
@@ -2269,10 +2367,10 @@ Panel {
         color: ShellTheme.Color.popups.border
       }
 
-      // Speed Dial Pane (beside keypad when wide, switchable view when narrow)
+      // Speed Dial Pane (single-column tab by default, optional pinned sidecar for BLF)
       ColumnLayout {
         id: speedDialPane
-        visible: root.showSpeedDial
+        visible: root.showSpeedDial && !root.showRecents
         Layout.fillWidth: true
         Layout.fillHeight: true
         Layout.minimumWidth: 0
@@ -2283,15 +2381,6 @@ Panel {
           Layout.fillWidth: true
           spacing: Style.space(4)
 
-          Button {
-            visible: !root.speedDialSideBySide
-            iconText: ""
-            text: ""
-            tooltipText: "Back to Dialpad"
-            fontSize: Style.font.caption
-            onClicked: root.showSpeedDial = false
-          }
-
           Text {
             Layout.fillWidth: true
             textFormat: Text.PlainText
@@ -2301,6 +2390,15 @@ Panel {
             font.bold: true
             color: ShellTheme.Color.foreground
             elide: Text.ElideRight
+          }
+
+          Button {
+            iconText: "󰐃"
+            text: ""
+            tooltipText: root.speedDialPinned ? "Unpin sidecar" : "Pin beside dialpad"
+            selected: root.speedDialPinned
+            fontSize: Style.font.caption
+            onClicked: root.speedDialPinned = !root.speedDialPinned
           }
 
           Button {
@@ -2336,6 +2434,68 @@ Panel {
           font.pixelSize: Style.space(10)
           color: Qt.darker(ShellTheme.Color.foreground, 1.5)
           elide: Text.ElideRight
+        }
+
+        // Inline search bar when dialpad is hidden (unpinned single-column tab)
+        Rectangle {
+          Layout.fillWidth: true
+          visible: !root.speedDialSideBySide
+          height: Style.space(28)
+          radius: Style.cornerRadius
+          color: "transparent"
+          border.width: 1
+          border.color: speedDialSearchInput.activeFocus ? ShellTheme.Color.accent : ShellTheme.Color.popups.border
+
+          RowLayout {
+            anchors.fill: parent
+            anchors.leftMargin: Style.space(8)
+            anchors.rightMargin: Style.space(4)
+            spacing: Style.space(4)
+
+            Item {
+              Layout.fillWidth: true
+              Layout.fillHeight: true
+
+              TextInput {
+                id: speedDialSearchInput
+                anchors.fill: parent
+                verticalAlignment: TextInput.AlignVCenter
+                text: root.dialNumber
+                font.family: Style.font.family
+                font.pixelSize: Style.font.caption
+                color: ShellTheme.Color.foreground
+                selectByMouse: true
+                clip: true
+                onTextChanged: {
+                  if (root.dialNumber !== text) {
+                    root.dialNumber = text
+                  }
+                }
+              }
+
+              Text {
+                anchors.fill: parent
+                verticalAlignment: Text.AlignVCenter
+                visible: speedDialSearchInput.text === ""
+                textFormat: Text.PlainText
+                text: "Search name or number…"
+                font.family: Style.font.family
+                font.pixelSize: Style.font.caption
+                color: Qt.darker(ShellTheme.Color.foreground, 1.7)
+              }
+            }
+
+            Button {
+              visible: root.dialNumber !== ""
+              text: "×"
+              tooltipText: "Clear search"
+              fontSize: Style.space(10)
+              onClicked: {
+                root.dialNumber = ""
+                speedDialSearchInput.forceActiveFocus()
+              }
+            }
+          }
         }
 
         // Domain configuration form
@@ -2581,7 +2741,7 @@ Panel {
           Layout.fillWidth: true
           Layout.fillHeight: true
           contentWidth: width
-          contentHeight: speedDialRows.implicitHeight
+          contentHeight: speedDialRows.implicitHeight + Style.space(2)
           clip: true
           boundsBehavior: Flickable.StopAtBounds
           flickableDirection: Flickable.VerticalFlick
@@ -2589,8 +2749,8 @@ Panel {
 
           ColumnLayout {
             id: speedDialRows
-            width: speedDialFlick.width - Style.space(4)
-            spacing: Style.space(6)
+            width: speedDialFlick.width
+            spacing: Style.space(4)
 
             Text {
               Layout.fillWidth: true
