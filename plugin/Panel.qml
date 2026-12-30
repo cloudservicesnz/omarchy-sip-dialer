@@ -71,7 +71,7 @@ Panel {
   property string speedDialDomainDraft: ""
   readonly property bool speedDialVisible: root.opened && root.showSpeedDial && !root.showAudioSettings && !root.showLogs
   readonly property real panelAvailableWidth: panel.fittedContentWidth(panel.contentWidth)
-  readonly property bool speedDialSideBySide: root.showSpeedDial && !root.showAudioSettings && !root.showLogs && root.panelAvailableWidth >= Style.space(620)
+  readonly property bool speedDialSideBySide: root.showSpeedDial && !root.showAudioSettings && !root.showLogs && root.panelAvailableWidth >= Style.space(580)
   readonly property bool speedDialBusy: speedDialSaveProcess.running || speedDialDeleteProcess.running || speedDialMoveProcess.running || speedDialDomainProcess.running
 
   ListModel {
@@ -1008,7 +1008,7 @@ Panel {
     owner: root
     bar: root.bar
     open: root.opened
-    contentWidth: (root.showSpeedDial && !root.showAudioSettings && !root.showLogs) ? Style.space(660) : Style.space(500)
+    contentWidth: (root.showSpeedDial && !root.showAudioSettings && !root.showLogs) ? Style.space(620) : Style.space(340)
     contentHeight: root.isInCall ? Style.space(620) : Style.space(560)
 
     ColumnLayout {
@@ -1624,7 +1624,7 @@ Panel {
         Layout.fillWidth: true
         Layout.fillHeight: true
         Layout.minimumWidth: 0
-        Layout.preferredWidth: root.speedDialSideBySide ? Style.space(350) : -1
+        Layout.preferredWidth: root.speedDialSideBySide ? Style.space(290) : -1
         visible: !root.showSpeedDial || root.speedDialSideBySide
         spacing: Style.space(8)
 
@@ -2276,7 +2276,7 @@ Panel {
         Layout.fillWidth: true
         Layout.fillHeight: true
         Layout.minimumWidth: 0
-        Layout.preferredWidth: root.speedDialSideBySide ? Style.space(250) : -1
+        Layout.preferredWidth: root.speedDialSideBySide ? Style.space(290) : -1
         spacing: Style.space(6)
 
         RowLayout {
