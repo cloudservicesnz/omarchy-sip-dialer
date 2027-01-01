@@ -56,7 +56,7 @@ The installer asks for each value. Press Enter to accept a default in `[brackets
 2. Extension (default `10`)
 3. Username (default: the extension)
 4. Password (typed in without echoing)
-5. Transport: `udp`, `tcp`, or `tls` (default `udp`)
+5. Transport: `udp`, `tcp`, `tls`, or `wss` (default `udp`)
 6. Port (default `5060`)
 7. STUN server (optional, blank disables it)
 

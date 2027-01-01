@@ -194,7 +194,8 @@ static bool is_valid_transport(const char *s)
     return s != NULL &&
            (strcmp(s, "udp") == 0 ||
             strcmp(s, "tcp") == 0 ||
-            strcmp(s, "tls") == 0);
+            strcmp(s, "tls") == 0 ||
+            strcmp(s, "wss") == 0);
 }
 
 static bool is_safe_user_token(const char *s)

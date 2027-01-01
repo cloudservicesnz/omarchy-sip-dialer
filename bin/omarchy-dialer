@@ -47,6 +47,224 @@ DEFAULT_PBX_CODES = {
 }
 PBX_CODE_KEYS = tuple(DEFAULT_PBX_CODES.keys())
 PBX_CODE_MAX_LEN = 32
+SUPPORTED_TRANSPORTS = ("udp", "tcp", "tls", "wss")
+DEFAULT_AUDIO_CODECS = "G722/16000/1,PCMA/8000/1,PCMU/8000/1"
+
+
+def validate_account_value(name: str, value: str) -> str:
+    if not isinstance(value, str):
+        raise ValueError(f"{name} must be a string")
+    if any(ord(ch) < 32 or ord(ch) == 127 or ch.isspace() or ch in ';<>"' for ch in value):
+        raise ValueError(f"{name} cannot contain spaces, ;, <, >, or double quotes")
+    return value
+
+
+def _extract_account_params(accounts_text: str):
+    """Extract existing auth_pass and audio_codecs from the first active account line."""
+    for line in (accounts_text or "").splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        address = re.match(r'^(?:[^"<]|"(?:\\.|[^"\\])*")*<sips?:[^>]+>(.*)$', line, re.IGNORECASE)
+        if not address:
+            continue
+        params = address.group(1)
+        existing_pass = ""
+        existing_codecs = ""
+        for token in re.finditer(r';\s*([A-Za-z0-9_]+)\s*=\s*("(?:\\.|[^"\\])*"|[^;]*)', params):
+            key = token.group(1).casefold()
+            val = token.group(2).strip()
+            if len(val) >= 2 and val[0] == '"' and val[-1] == '"':
+                val = val[1:-1]
+            if key == "auth_pass":
+                existing_pass = val
+            elif key == "audio_codecs":
+                existing_codecs = val
+        return existing_pass, existing_codecs
+    return "", ""
+
+
+def _read_accounts_text():
+    try:
+        return ACCOUNTS_PATH.read_text(encoding="utf-8", errors="surrogateescape")
+    except OSError:
+        return ""
+
+
+def _write_private_file(path, text: str):
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    temp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=target.parent, delete=False
+        ) as output:
+            temp_path = output.name
+            os.fchmod(output.fileno(), 0o600)
+            output.write(text)
+            output.flush()
+            os.fsync(output.fileno())
+        os.replace(temp_path, target)
+        temp_path = None
+    finally:
+        if temp_path and os.path.exists(temp_path):
+            os.unlink(temp_path)
+
+
+def format_baresip_account(username, server, port, transport, password, stun_server="", codecs=""):
+    stun_params = ""
+    if stun_server:
+        stun_params = f';medianat=stun;stunserver="stun:{stun_server}"'
+    codec_list = codecs or DEFAULT_AUDIO_CODECS
+    return (
+        "# Baresip accounts configuration for Omarchy\n"
+        "# Format: <sip:USER@SERVER;transport=TRANSPORT>;auth_user=USER;auth_pass=PASSWORD;regint=REGINT;natpinhole=yes;audio_codecs=G722/16000/1,PCMA/8000/1,PCMU/8000/1;dtmfmode=rtpevent\n"
+        f"<sip:{username}@{server}:{port};transport={transport}>;"
+        f"auth_user={username};auth_pass={password};regint=60{stun_params};"
+        f"natpinhole=yes;audio_codecs={codec_list};dtmfmode=rtpevent\n"
+    )
+
+
+def cmd_account(args):
+    cfg = load_sip_config()
+    existing_pass, _ = _extract_account_params(_read_accounts_text())
+    raw_port = cfg.get("port", 5060)
+    try:
+        port = int(raw_port)
+    except (TypeError, ValueError):
+        port = 5060
+    transport = str(cfg.get("transport") or "udp").strip().lower() or "udp"
+    if transport not in SUPPORTED_TRANSPORTS:
+        transport = "udp"
+    print(json.dumps({
+        "ok": True,
+        "extension": str(cfg.get("extension") or ""),
+        "username": str(cfg.get("username") or ""),
+        "server": str(cfg.get("server") or ""),
+        "port": port,
+        "transport": transport,
+        "stun_server": str(cfg.get("stun_server") or ""),
+        "has_password": bool(existing_pass),
+        "supported_transports": list(SUPPORTED_TRANSPORTS),
+    }))
+    return 0
+
+
+def cmd_set_account(args):
+    cfg = load_sip_config()
+    existing_pass, existing_codecs = _extract_account_params(_read_accounts_text())
+    try:
+        server = (args.server if args.server is not None else str(cfg.get("server") or "")).strip()
+        if not server:
+            raise ValueError("SIP server is required")
+        validate_account_value("SIP server", server)
+
+        extension = (args.extension if args.extension is not None else str(cfg.get("extension") or "")).strip()
+        if not extension:
+            raise ValueError("Extension is required")
+        validate_account_value("Extension", extension)
+
+        username = (args.username if args.username is not None else str(cfg.get("username") or "")).strip()
+        if not username:
+            username = extension
+        validate_account_value("Username", username)
+
+        raw_port = args.port if args.port is not None else cfg.get("port", 5060)
+        try:
+            port = int(str(raw_port).strip())
+        except (TypeError, ValueError):
+            raise ValueError("Port must be a number between 1 and 65535")
+        if not (1 <= port <= 65535):
+            raise ValueError("Port must be between 1 and 65535")
+
+        transport = (args.transport if args.transport is not None else str(cfg.get("transport") or "udp")).strip().lower()
+        if transport not in SUPPORTED_TRANSPORTS:
+            raise ValueError(f"Transport must be one of: {', '.join(SUPPORTED_TRANSPORTS)}")
+
+        stun_raw = args.stun if args.stun is not None else str(cfg.get("stun_server") or "")
+        stun_server = stun_raw.strip()
+        if stun_server.lower().startswith("stun:"):
+            stun_server = stun_server[5:]
+        validate_account_value("STUN server", stun_server)
+
+        new_password = ""
+        if getattr(args, "password_stdin", False):
+            new_password = sys.stdin.readline().rstrip("\r\n")
+        elif getattr(args, "password", None) is not None:
+            new_password = args.password
+        if new_password:
+            validate_account_value("Password", new_password)
+            password = new_password
+        elif existing_pass:
+            password = existing_pass
+        else:
+            raise ValueError("SIP password is required")
+    except ValueError as exc:
+        print(json.dumps({"ok": False, "saved": False, "applied": False, "error": str(exc)}))
+        return 1
+
+    try:
+        account_text = format_baresip_account(
+            username=username,
+            server=server,
+            port=port,
+            transport=transport,
+            password=password,
+            stun_server=stun_server,
+            codecs=existing_codecs,
+        )
+        _write_private_file(ACCOUNTS_PATH, account_text)
+
+        updated_cfg = dict(cfg)
+        updated_cfg.update({
+            "extension": extension,
+            "username": username,
+            "server": server,
+            "port": port,
+            "transport": transport,
+            "stun_server": stun_server,
+        })
+        updated_cfg.pop("password", None)
+        _write_private_file(CONFIG_PATH, json.dumps(updated_cfg, indent=2) + "\n")
+    except OSError as exc:
+        print(json.dumps({
+            "ok": False, "saved": False, "applied": False,
+            "error": f"Could not save SIP account: {exc}",
+        }))
+        return 1
+
+    try:
+        running = check_codec_apply()
+    except ValueError as exc:
+        print(json.dumps({
+            "ok": False, "saved": True, "applied": False,
+            "error": f"Account saved. {exc}",
+        }))
+        return 1
+
+    if not running:
+        print(json.dumps({
+            "ok": True, "saved": True, "applied": False,
+            "message": "Account saved. It takes effect when Baresip starts.",
+        }))
+        return 0
+
+    try:
+        subprocess.run(
+            ["systemctl", "--user", "restart", "baresip.service"],
+            capture_output=True, check=True, timeout=10,
+        )
+        print(json.dumps({
+            "ok": True, "saved": True, "applied": True,
+            "message": "Account saved and SIP restarted.",
+        }))
+        return 0
+    except (OSError, subprocess.SubprocessError):
+        print(json.dumps({
+            "ok": False, "saved": True, "applied": False,
+            "error": "Account saved, but Baresip could not restart.",
+        }))
+        return 1
 
 
 def load_pbx_codes(cfg=None):
@@ -2236,6 +2454,19 @@ def main():
     # Voicemail
     subparsers.add_parser("voicemail", help="Dial configured voicemail code")
 
+    # Account
+    subparsers.add_parser("account", help="Get configured SIP account settings")
+    p_acct = subparsers.add_parser("set-account", help="Update SIP account settings and restart Baresip if idle")
+    p_acct.add_argument("--server", default=None)
+    p_acct.add_argument("--extension", default=None)
+    p_acct.add_argument("--username", default=None)
+    p_acct.add_argument("--port", default=None)
+    p_acct.add_argument("--transport", choices=SUPPORTED_TRANSPORTS, default=None)
+    p_acct.add_argument("--stun", default=None)
+    p_acct.add_argument("--password", default=None)
+    p_acct.add_argument("--password-stdin", action="store_true", default=False,
+                        help="Read SIP password from first line of stdin (empty keeps existing password)")
+
     # PBX codes
     subparsers.add_parser("pbx-codes", help="Get configured PBX feature codes")
     p_pbx = subparsers.add_parser("set-pbx-codes", help="Update PBX feature codes")
@@ -2347,6 +2578,10 @@ def main():
         return cmd_pickup(args)
     elif args.command == "voicemail":
         return cmd_voicemail(args)
+    elif args.command == "account":
+        return cmd_account(args)
+    elif args.command == "set-account":
+        return cmd_set_account(args)
     elif args.command == "pbx-codes":
         return cmd_pbx_codes(args)
     elif args.command == "set-pbx-codes":

@@ -41,7 +41,7 @@ Options:
   --password PASS      SIP password. Prefer the prompt: flags show up in
                        shell history and in the process list.
   --port PORT          SIP port (default: 5060)
-  --transport PROTO    udp, tcp, or tls (default: udp)
+  --transport PROTO    udp, tcp, tls, or wss (default: udp)
   --stun SERVER        Enable STUN with this server (host:port)
   --upgrade            Update the app and preserve SIP settings
   --non-interactive    Never prompt. Missing required values are an error.
@@ -199,7 +199,7 @@ if ! $UPGRADE; then
     ask SIP_EXT "SIP extension number" "10"
     ask SIP_USER "SIP username / auth ID" "$SIP_EXT"
     ask SIP_PASS "SIP password" "" secret
-    ask SIP_TRANSPORT "Transport (udp, tcp, or tls)" "udp"
+    ask SIP_TRANSPORT "Transport (udp, tcp, tls, or wss)" "udp"
     ask SIP_PORT "SIP port" "5060"
     if [[ -z "$STUN_SERVER" ]] && ! $NON_INTERACTIVE; then
         read -rp "STUN server (host:port, leave blank to disable): " STUN_SERVER
@@ -215,8 +215,8 @@ if ! $UPGRADE; then
     check_value "STUN server" "$STUN_SERVER"
     [[ "$SIP_PORT" =~ ^[0-9]+$ ]] || die "port must be a number"
     case "$SIP_TRANSPORT" in
-        udp|tcp|tls) ;;
-        *) die "transport must be udp, tcp, or tls" ;;
+        udp|tcp|tls|wss) ;;
+        *) die "transport must be udp, tcp, tls, or wss" ;;
     esac
 
     echo ""

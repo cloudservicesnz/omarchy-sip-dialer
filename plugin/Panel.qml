@@ -46,8 +46,21 @@ Panel {
   property string pbxVoicemail: "*97"
   property string pbxMessage: ""
 
+  // SIP Account settings state
+  property string accountExtension: ""
+  property string accountUsername: ""
+  property string accountServer: ""
+  property string accountPort: "5060"
+  property string accountTransport: "udp"
+  property string accountStun: ""
+  property string accountPassword: ""
+  property bool accountHasPassword: false
+  property string accountMessage: ""
+  property bool accountIsError: false
+
   // Drawer states
   property bool showAudioSettings: false
+  property bool showAccountSettings: false
   property bool showCodecSettings: false
   property bool showPbxSettings: false
   property bool showLogs: false
@@ -460,6 +473,31 @@ Panel {
     }
   }
 
+  function loadAccount() {
+    if (!accountProcess.running) {
+      accountProcess.running = true
+    }
+  }
+
+  function saveAccount() {
+    if (accountSaveProcess.running) return
+    accountMessage = ""
+    accountIsError = false
+    accountSaveProcess.pendingPassword = root.accountPassword
+    accountSaveProcess.stdinEnabled = true
+    accountSaveProcess.command = [
+      root.dialerBin, "set-account",
+      "--server", root.accountServer,
+      "--extension", root.accountExtension,
+      "--username", root.accountUsername,
+      "--port", root.accountPort,
+      "--transport", root.accountTransport,
+      "--stun", root.accountStun,
+      "--password-stdin"
+    ]
+    accountSaveProcess.running = true
+  }
+
   function loadPbxCodes() {
     if (!pbxCodesProcess.running) {
       pbxCodesProcess.running = true
@@ -493,7 +531,12 @@ Panel {
     root.controller.show()
     refreshStatus()
     loadRecents()
-    if (showAudioSettings) loadAudioDevices()
+    if (showAudioSettings) {
+      if (showAccountSettings) loadAccount()
+      else if (showCodecSettings) loadCodecs()
+      else if (showPbxSettings) loadPbxCodes()
+      else loadAudioDevices()
+    }
     if (showLogs) loadLogs()
     if (showSpeedDial && !showAudioSettings && !showLogs) loadSpeedDial()
   }
@@ -501,6 +544,7 @@ Panel {
   function close() {
     root.controller.hide()
     root.showAudioSettings = false
+    root.showAccountSettings = false
     root.showCodecSettings = false
     root.showPbxSettings = false
     root.showLogs = false
@@ -960,6 +1004,62 @@ Panel {
   }
 
   Process {
+    id: accountProcess
+    running: false
+    command: [root.dialerBin, "account"]
+    stdout: StdioCollector {
+      id: accountOut
+      waitForEnd: true
+      onStreamFinished: function() {
+        try {
+          var data = JSON.parse(accountOut.text)
+          if (data.ok) {
+            root.accountExtension = data.extension || ""
+            root.accountUsername = data.username || ""
+            root.accountServer = data.server || ""
+            root.accountPort = String(data.port || 5060)
+            root.accountTransport = data.transport || "udp"
+            root.accountStun = data.stun_server || ""
+            root.accountHasPassword = data.has_password === true
+          }
+        } catch (e) {}
+      }
+    }
+  }
+
+  Process {
+    id: accountSaveProcess
+    property string pendingPassword: ""
+    running: false
+    stdinEnabled: true
+    onStarted: {
+      write(accountSaveProcess.pendingPassword + "\n")
+      accountSaveProcess.pendingPassword = ""
+      stdinEnabled = false
+    }
+    stdout: StdioCollector {
+      id: accountSaveOut
+      waitForEnd: true
+      onStreamFinished: function() {
+        accountSaveProcess.stdinEnabled = true
+        try {
+          var data = JSON.parse(accountSaveOut.text)
+          root.accountMessage = data.ok ? (data.message || "Account saved.") : (data.error || "Could not save SIP account.")
+          root.accountIsError = !data.ok
+          if (data.saved) {
+            root.accountPassword = ""
+            root.loadAccount()
+          }
+        } catch (e) {
+          root.accountMessage = "Could not save SIP account."
+          root.accountIsError = true
+        }
+        root.refreshStatus()
+      }
+    }
+  }
+
+  Process {
     id: pbxCodesProcess
     running: false
     command: [root.dialerBin, "pbx-codes"]
@@ -1094,28 +1194,32 @@ Panel {
             root.showLogs = !root.showLogs
             if (root.showLogs) {
               root.showAudioSettings = false
+              root.showAccountSettings = false
               root.showCodecSettings = false
+              root.showPbxSettings = false
               root.showRecents = false
               root.loadLogs()
             }
           }
         }
 
-        // Audio Settings Toggle Button
+        // Settings Toggle Button
         Button {
           id: settingsButton
           focusable: true
           iconText: ""
           text: ""
-          tooltipText: root.showAudioSettings ? "Show Dialpad" : "Audio Settings"
+          tooltipText: root.showAudioSettings ? "Show Dialpad" : "Settings"
           selected: root.showAudioSettings
           fontSize: Style.font.caption
           onClicked: {
             root.showAudioSettings = !root.showAudioSettings
-            root.showCodecSettings = false
             if (root.showAudioSettings) {
               root.showLogs = false
               root.showRecents = false
+              root.showAccountSettings = false
+              root.showCodecSettings = false
+              root.showPbxSettings = false
               root.loadAudioDevices()
             }
           }
@@ -1130,7 +1234,9 @@ Panel {
           onClicked: {
             root.refreshStatus()
             if (root.showLogs) root.loadLogs()
-            else if (root.showCodecSettings) root.loadCodecs()
+            else if (root.showAudioSettings && root.showAccountSettings) root.loadAccount()
+            else if (root.showAudioSettings && root.showCodecSettings) root.loadCodecs()
+            else if (root.showAudioSettings && root.showPbxSettings) root.loadPbxCodes()
             else if (root.showAudioSettings) root.loadAudioDevices()
             else if (root.showRecents) root.loadRecents()
             else if (root.showSpeedDial) root.loadSpeedDial(true)
@@ -1197,43 +1303,274 @@ Panel {
         }
       }
 
+      // Settings tab bar (visible inside Settings drawer)
+      RowLayout {
+        Layout.fillWidth: true
+        visible: root.showAudioSettings
+        spacing: Style.space(4)
+
+        Button {
+          Layout.fillWidth: true
+          Layout.preferredWidth: 0
+          Layout.minimumWidth: 0
+          text: "Account"
+          tooltipText: "SIP Account Settings"
+          selected: root.showAccountSettings
+          fontSize: Style.font.caption
+          onClicked: {
+            root.showAccountSettings = true
+            root.showCodecSettings = false
+            root.showPbxSettings = false
+            root.accountMessage = ""
+            root.loadAccount()
+          }
+        }
+
+        Button {
+          Layout.fillWidth: true
+          Layout.preferredWidth: 0
+          Layout.minimumWidth: 0
+          text: "Audio"
+          tooltipText: "Audio & Ringer Settings"
+          selected: !root.showAccountSettings && !root.showCodecSettings && !root.showPbxSettings
+          fontSize: Style.font.caption
+          onClicked: {
+            root.showAccountSettings = false
+            root.showCodecSettings = false
+            root.showPbxSettings = false
+            root.loadAudioDevices()
+          }
+        }
+
+        Button {
+          Layout.fillWidth: true
+          Layout.preferredWidth: 0
+          Layout.minimumWidth: 0
+          text: "Codecs"
+          tooltipText: "Codec Priority"
+          selected: root.showCodecSettings
+          fontSize: Style.font.caption
+          onClicked: {
+            root.showAccountSettings = false
+            root.showCodecSettings = true
+            root.showPbxSettings = false
+            root.loadCodecs()
+          }
+        }
+
+        Button {
+          Layout.fillWidth: true
+          Layout.preferredWidth: 0
+          Layout.minimumWidth: 0
+          text: "PBX"
+          tooltipText: "PBX Feature Codes"
+          selected: root.showPbxSettings
+          fontSize: Style.font.caption
+          onClicked: {
+            root.showAccountSettings = false
+            root.showCodecSettings = false
+            root.showPbxSettings = true
+            root.pbxMessage = ""
+            root.loadPbxCodes()
+          }
+        }
+      }
+
+      // ----------------------------------------------------
+      // VIEW A0: SIP ACCOUNT SETTINGS TAB
+      // ----------------------------------------------------
+      ColumnLayout {
+        Layout.fillWidth: true
+        Layout.fillHeight: true
+        visible: root.showAudioSettings && root.showAccountSettings
+        spacing: Style.space(6)
+
+        Text {
+          textFormat: Text.PlainText
+          text: "SIP Account"
+          font.family: Style.font.family
+          font.pixelSize: Style.font.body
+          font.bold: true
+          color: ShellTheme.Color.foreground
+        }
+
+        Flickable {
+          id: accountFormFlick
+          Layout.fillWidth: true
+          Layout.fillHeight: true
+          contentWidth: width
+          contentHeight: accountFormGrid.implicitHeight
+          clip: true
+          boundsBehavior: Flickable.StopAtBounds
+          ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+
+          ColumnLayout {
+            id: accountFormGrid
+            width: accountFormFlick.width - Style.space(4)
+            spacing: Style.space(6)
+
+            GridLayout {
+              Layout.fillWidth: true
+              columns: 2
+              rowSpacing: Style.space(6)
+              columnSpacing: Style.space(8)
+
+              Text { text: "Server"; font.family: Style.font.family; font.pixelSize: Style.font.caption; color: ShellTheme.Color.foreground }
+              Rectangle {
+                Layout.fillWidth: true; height: Style.space(28); radius: Style.cornerRadius
+                color: "transparent"; border.width: 1; border.color: ShellTheme.Color.popups.border
+                TextInput {
+                  anchors.fill: parent; anchors.margins: Style.space(4)
+                  text: root.accountServer; font.family: Style.font.family; font.pixelSize: Style.font.caption
+                  color: ShellTheme.Color.foreground; selectByMouse: true; clip: true
+                  onTextChanged: root.accountServer = text
+                }
+              }
+
+              Text { text: "Extension"; font.family: Style.font.family; font.pixelSize: Style.font.caption; color: ShellTheme.Color.foreground }
+              Rectangle {
+                Layout.fillWidth: true; height: Style.space(28); radius: Style.cornerRadius
+                color: "transparent"; border.width: 1; border.color: ShellTheme.Color.popups.border
+                TextInput {
+                  anchors.fill: parent; anchors.margins: Style.space(4)
+                  text: root.accountExtension; font.family: Style.font.family; font.pixelSize: Style.font.caption
+                  color: ShellTheme.Color.foreground; selectByMouse: true; clip: true
+                  onTextChanged: root.accountExtension = text
+                }
+              }
+
+              Text { text: "Username"; font.family: Style.font.family; font.pixelSize: Style.font.caption; color: ShellTheme.Color.foreground }
+              Rectangle {
+                Layout.fillWidth: true; height: Style.space(28); radius: Style.cornerRadius
+                color: "transparent"; border.width: 1; border.color: ShellTheme.Color.popups.border
+                TextInput {
+                  anchors.fill: parent; anchors.margins: Style.space(4)
+                  text: root.accountUsername; font.family: Style.font.family; font.pixelSize: Style.font.caption
+                  color: ShellTheme.Color.foreground; selectByMouse: true; clip: true
+                  onTextChanged: root.accountUsername = text
+                }
+              }
+
+              Text { text: "Password"; font.family: Style.font.family; font.pixelSize: Style.font.caption; color: ShellTheme.Color.foreground }
+              Rectangle {
+                Layout.fillWidth: true; height: Style.space(28); radius: Style.cornerRadius
+                color: "transparent"; border.width: 1; border.color: ShellTheme.Color.popups.border
+                TextInput {
+                  id: accountPasswordInput
+                  anchors.fill: parent; anchors.margins: Style.space(4)
+                  echoMode: TextInput.Password
+                  text: root.accountPassword; font.family: Style.font.family; font.pixelSize: Style.font.caption
+                  color: ShellTheme.Color.foreground; selectByMouse: true; clip: true
+                  onTextChanged: root.accountPassword = text
+                }
+                Text {
+                  anchors.fill: parent; anchors.margins: Style.space(4)
+                  verticalAlignment: Text.AlignVCenter
+                  visible: accountPasswordInput.text === "" && root.accountHasPassword
+                  textFormat: Text.PlainText
+                  text: "Leave blank to keep current"
+                  font.family: Style.font.family
+                  font.pixelSize: Style.font.caption
+                  color: Qt.darker(ShellTheme.Color.foreground, 1.8)
+                }
+              }
+
+              Text { text: "Port"; font.family: Style.font.family; font.pixelSize: Style.font.caption; color: ShellTheme.Color.foreground }
+              Rectangle {
+                Layout.fillWidth: true; height: Style.space(28); radius: Style.cornerRadius
+                color: "transparent"; border.width: 1; border.color: ShellTheme.Color.popups.border
+                TextInput {
+                  anchors.fill: parent; anchors.margins: Style.space(4)
+                  text: root.accountPort; font.family: Style.font.family; font.pixelSize: Style.font.caption
+                  color: ShellTheme.Color.foreground; selectByMouse: true; clip: true
+                  onTextChanged: root.accountPort = text
+                }
+              }
+
+              Text { text: "STUN"; font.family: Style.font.family; font.pixelSize: Style.font.caption; color: ShellTheme.Color.foreground }
+              Rectangle {
+                Layout.fillWidth: true; height: Style.space(28); radius: Style.cornerRadius
+                color: "transparent"; border.width: 1; border.color: ShellTheme.Color.popups.border
+                TextInput {
+                  id: accountStunInput
+                  anchors.fill: parent; anchors.margins: Style.space(4)
+                  text: root.accountStun; font.family: Style.font.family; font.pixelSize: Style.font.caption
+                  color: ShellTheme.Color.foreground; selectByMouse: true; clip: true
+                  onTextChanged: root.accountStun = text
+                }
+                Text {
+                  anchors.fill: parent; anchors.margins: Style.space(4)
+                  verticalAlignment: Text.AlignVCenter
+                  visible: accountStunInput.text === ""
+                  textFormat: Text.PlainText
+                  text: "Optional (host:port)"
+                  font.family: Style.font.family
+                  font.pixelSize: Style.font.caption
+                  color: Qt.darker(ShellTheme.Color.foreground, 1.8)
+                }
+              }
+            }
+
+            Dropdown {
+              Layout.fillWidth: true
+              Layout.minimumWidth: 0
+              label: "Transport"
+              value: root.accountTransport
+              options: [
+                {value: "udp", label: "UDP"},
+                {value: "tcp", label: "TCP"},
+                {value: "tls", label: "TLS"},
+                {value: "wss", label: "WSS (Secure WebSocket)"}
+              ]
+              onChanged: function(tp) { root.accountTransport = tp }
+            }
+
+            Text {
+              Layout.fillWidth: true
+              visible: root.accountMessage !== ""
+              textFormat: Text.PlainText
+              text: root.accountMessage
+              wrapMode: Text.Wrap
+              font.family: Style.font.family
+              font.pixelSize: Style.font.caption
+              color: root.accountIsError ? ShellTheme.Color.warning : ShellTheme.Color.foreground
+            }
+          }
+        }
+
+        Button {
+          Layout.fillWidth: true
+          text: accountSaveProcess.running ? "Saving…" : "Save & Restart SIP"
+          fontSize: Style.font.caption
+          enabled: !accountSaveProcess.running && !root.isInCall
+          onClicked: root.saveAccount()
+        }
+
+        Button {
+          Layout.fillWidth: true
+          iconText: ""
+          text: "Back to Dialpad"
+          fontSize: Style.font.body
+          onClicked: root.showAudioSettings = false
+        }
+      }
+
       // ----------------------------------------------------
       // VIEW A: AUDIO SETTINGS DRAWER (When showAudioSettings is true)
       // ----------------------------------------------------
       ColumnLayout {
         Layout.fillWidth: true
         Layout.fillHeight: true
-        visible: root.showAudioSettings && !root.showCodecSettings && !root.showPbxSettings
+        visible: root.showAudioSettings && !root.showAccountSettings && !root.showCodecSettings && !root.showPbxSettings
         spacing: Style.space(8)
 
-        RowLayout {
-          Layout.fillWidth: true
-          Text {
-            Layout.fillWidth: true
-            textFormat: Text.PlainText
-            text: "Audio Settings"
-            font.family: Style.font.family
-            font.pixelSize: Style.font.body
-            font.bold: true
-            color: ShellTheme.Color.foreground
-          }
-          Button {
-            text: "PBX Codes"
-            fontSize: Style.font.caption
-            onClicked: {
-              root.showPbxSettings = true
-              root.pbxMessage = ""
-              root.loadPbxCodes()
-            }
-          }
-          Button {
-            text: "Codec Priority"
-            fontSize: Style.font.caption
-            onClicked: {
-              root.showCodecSettings = true
-              root.loadCodecs()
-            }
-          }
+        Text {
+          textFormat: Text.PlainText
+          text: "Audio Settings"
+          font.family: Style.font.family
+          font.pixelSize: Style.font.body
+          font.bold: true
+          color: ShellTheme.Color.foreground
         }
 
         Dropdown {
@@ -1450,9 +1787,10 @@ Panel {
         }
         Button {
           Layout.fillWidth: true
-          text: "Back to Audio Settings"
+          iconText: ""
+          text: "Back to Dialpad"
           fontSize: Style.font.body
-          onClicked: root.showCodecSettings = false
+          onClicked: root.showAudioSettings = false
         }
       }
 
@@ -1585,9 +1923,10 @@ Panel {
 
         Button {
           Layout.fillWidth: true
-          text: "Back to Audio Settings"
+          iconText: ""
+          text: "Back to Dialpad"
           fontSize: Style.font.body
-          onClicked: root.showPbxSettings = false
+          onClicked: root.showAudioSettings = false
         }
       }
 
